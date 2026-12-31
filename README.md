@@ -60,6 +60,9 @@ DockVeil/
 │   ├── engine.py                        # 零注入高刷 Win32 任务栏、双唤出避让恢复与 XAML 胶囊重排引擎
 │   ├── edge_glow.py                     # 晨晖柳絮浮光（丁达尔柔晖光雾 + 分层发光柳絮粒子）
 │   ├── taskbar_veil.py                  # 液态光学玻璃实时斯涅尔折射合成器 & 梵高油画胶囊罩层
+│   ├── glass_capture.py                 # 后台抓图、任务栏布局校验及 GDI 缓冲区管理
+│   ├── icon_matte.py                    # 图标半透明边缘还原与局部更新
+│   ├── taskbar_preview.py               # Windows 原生悬停缩略图定位与复位
 │   ├── tray.py                          # 纯 Win32 原生暗色系统托盘与 TaskbarCreated 自愈
 │   ├── native_tweaks.py                 # Win11 26H2 原生注册表项与开机自启管理
 │   ├── starry_renderer.py               # OpenGL 3.30 + GLSL 油画流动/视差/漩涡/波纹着色器
@@ -72,6 +75,7 @@ DockVeil/
 │   ├── dockveil.rc                      # Win32 资源脚本 (ICON + VERSIONINFO)
 │   └── build.bat                        # MinGW-w64 一键本地编译脚本
 ├── main.py                              # 单实例入口
+├── tests/                               # Windows 任务栏布局、动画、扣像与预览回归测试
 ├── setup.ps1 / setup.bat                # 新电脑一键初始化环境与快捷方式
 ├── launch.vbs / start.bat               # 无黑框启动脚本
 ├── CHANGELOG.md                         # 完整版本更新日志

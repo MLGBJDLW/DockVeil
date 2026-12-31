@@ -330,6 +330,7 @@ class EdgeGlowOverlay:
         self._halo_buf: np.ndarray | None = None
         self._core_buf: np.ndarray | None = None
         self._bgra_buf: np.ndarray | None = None
+        self._profile_key = None
 
         self._motes: list[_CatkinMote] = []
         self._init_motes()
@@ -445,6 +446,8 @@ class EdgeGlowOverlay:
         if self.hwnd and self._visible:
             user32.ShowWindow(self.hwnd, SW_HIDE)
             self._visible = False
+            self._last_cursor = None
+            self._smooth_pos = None
 
     def destroy(self) -> None:
         self._free_dib()
@@ -481,9 +484,15 @@ class EdgeGlowOverlay:
         # =====================================================================
         # 1. Soft Tyndall Sunbeam Mist & Undulating Gossamer Rim Silk (NO boxes!)
         # =====================================================================
-        u_vec = np.linspace(0.0, 1.0, span, dtype=np.float32)
-        # Longitudinal spotlight envelope centered smoothly around approaching cursor (clamp >= 0 against float32 sin(pi) < 0!)
-        end_feather = np.maximum(0.0, np.sin(u_vec * math.pi)) ** 1.35
+        profile_key = (span, band, edge, thickness)
+        if self._profile_key != profile_key:
+            self._u_vec = np.linspace(0.0, 1.0, span, dtype=np.float32)
+            self._end_feather = np.maximum(0.0, np.sin(self._u_vec * math.pi)) ** 1.35
+            d = np.arange(band, dtype=np.float32)
+            self._d_from_edge = d[::-1] if edge in ("right", "bottom") else d
+            self._silk_rim = np.exp(-((self._d_from_edge / max(1.0, 0.85 + 0.18 * thickness)) ** 1.85))
+            self._profile_key = profile_key
+        u_vec, end_feather = self._u_vec, self._end_feather
         beam_sigma = 0.34 - 0.13 * prox
         spot_vec = np.exp(-0.5 * (((u_vec - cursor_frac) / max(0.11, beam_sigma)) ** 2))
         # Diagonal drifting Tyndall sunbeam shafts filtering across the edge!
@@ -495,16 +504,10 @@ class EdgeGlowOverlay:
         long_mist = end_feather * ((0.24 * (1.0 - prox) + (0.35 + 0.65 * prox) * spot_vec)) * shafts
 
         # Inward exponential mist decay from the screen edge (zero sharp boundary!)
-        d_idx = np.arange(band, dtype=np.float32)
-        if edge in ("right", "bottom"):
-            d_from_edge = (band - 1.0) - d_idx
-        else:
-            d_from_edge = d_idx
-
         mist_spread = (5.5 + thickness * 1.35) * (0.48 + 0.92 * prox)
-        inward_mist = np.exp(-d_from_edge / max(3.5, mist_spread)) * (0.14 + 0.32 * prox)
+        inward_mist = np.exp(-self._d_from_edge / max(3.5, mist_spread)) * (0.14 + 0.32 * prox)
         # Delicate 1.2px gossamer silk rim thread breathing softly right on the bezel
-        silk_rim_inward = np.exp(-((d_from_edge / max(1.0, 0.85 + 0.18 * thickness)) ** 1.85))
+        silk_rim_inward = self._silk_rim
         silk_wave = (
             0.55
             + 0.45 * np.sin(u_vec * 23.0 + t_now * 1.9) * np.cos(u_vec * 11.0 - t_now * 1.2)
@@ -667,7 +670,8 @@ class EdgeGlowOverlay:
 
         # Smooth proximity & track real mouse velocity to generate aerodynamic breeze wake!
         p_target = max(0.0, min(1.0, proximity))
-        self._smooth_prox += (p_target - self._smooth_prox) * min(1.0, dt * 14.0)
+        rate = 34 if p_target > self._smooth_prox else 15
+        self._smooth_prox += (p_target - self._smooth_prox) * (1 - math.exp(-rate * dt))
         sp_prox = self._smooth_prox
 
         vertical = edge in ("left", "right")
@@ -723,30 +727,22 @@ class EdgeGlowOverlay:
         if not self._ensure_dib(w, h):
             return
 
-        # Smoothly glide canvas window & internal spotlight toward cursor along the edge
+        # Follow the pointer more closely near the edge, keeping the slow
+        # return toward center and the independent catkin drift.
+        center_c = (mon.top if vertical else mon.left) + mon_span * .5
+        target_c = center_c
+        if cursor_pos is not None and sp_prox > 0.01:
+            target_c += (cursor_pos[1 if vertical else 0] - center_c) * min(1., sp_prox * 1.32)
+        if self._smooth_pos is None:
+            self._smooth_pos = target_c
+        else:
+            follow = 1 - math.exp(-dt * (15 + 42 * p_target))
+            self._smooth_pos += (target_c - self._smooth_pos) * follow
         if vertical:
-            center_c = mon.top + mon.height * 0.5
-            target_c = center_c
-            if cursor_pos is not None and sp_prox > 0.01:
-                blend_k = min(1.0, sp_prox * 1.32)
-                target_c = center_c + (cursor_pos[1] - center_c) * blend_k
-            if self._smooth_pos is None:
-                self._smooth_pos = target_c
-            else:
-                self._smooth_pos += (target_c - self._smooth_pos) * min(1.0, dt * 15.0)
             y = int(round(max(mon.top, min(mon.bottom - h, self._smooth_pos - h * 0.5))))
             x = mon.left if edge == "left" else mon.right - w
             cur_local = ((cursor_pos[1] - y) / max(1.0, float(h))) if cursor_pos is not None else 0.5
         else:
-            center_c = mon.left + mon.width * 0.5
-            target_c = center_c
-            if cursor_pos is not None and sp_prox > 0.01:
-                blend_k = min(1.0, sp_prox * 1.32)
-                target_c = center_c + (cursor_pos[0] - center_c) * blend_k
-            if self._smooth_pos is None:
-                self._smooth_pos = target_c
-            else:
-                self._smooth_pos += (target_c - self._smooth_pos) * min(1.0, dt * 15.0)
             x = int(round(max(mon.left, min(mon.right - w, self._smooth_pos - w * 0.5))))
             y = mon.top if edge == "top" else mon.bottom - h
             cur_local = ((cursor_pos[0] - x) / max(1.0, float(w))) if cursor_pos is not None else 0.5

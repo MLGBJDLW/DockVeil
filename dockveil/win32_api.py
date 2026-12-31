@@ -197,6 +197,18 @@ user32.IsHungAppWindow.restype = wintypes.BOOL
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
 user32.GetWindowRect.restype = wintypes.BOOL
 
+user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+user32.GetDpiForWindow.restype = wintypes.UINT
+
+user32.GetParent.argtypes = [wintypes.HWND]
+user32.GetParent.restype = wintypes.HWND
+
+user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetWindow.restype = wintypes.HWND
+
+user32.GetWindowRgnBox.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+user32.GetWindowRgnBox.restype = ctypes.c_int
+
 user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
 user32.GetCursorPos.restype = wintypes.BOOL
 
@@ -255,6 +267,9 @@ gdi32.BitBlt.argtypes = [
     wintypes.DWORD,
 ]
 gdi32.BitBlt.restype = wintypes.BOOL
+
+gdi32.GdiFlush.argtypes = []
+gdi32.GdiFlush.restype = wintypes.BOOL
 
 gdi32.CreateRectRgn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
 gdi32.CreateRectRgn.restype = wintypes.HRGN

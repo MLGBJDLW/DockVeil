@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 
 from .config import DockVeilConfig
 from .edge_glow import EdgeGlowOverlay
+from .taskbar_preview import TaskbarPreview
 from .taskbar_veil import TaskbarGlassVeil
 from .win32_api import (
     Box,
@@ -70,6 +71,7 @@ from .win32_api import (
 WM_HOTKEY = 0x0312
 PM_REMOVE = 0x0001
 HOTKEY_ID = 0x4456  # 'DV'
+BRIDGE_CLASS = "Windows.UI.Composition.DesktopWindowContentBridge"
 
 SHELL_POPUP_PROCESSES = {
     "startmenuexperiencehost.exe",
@@ -169,10 +171,18 @@ def apply_easing(t: float, kind: str) -> float:
     if kind == "expo_out":
         return 1.0 - (2.0 ** (-10.0 * t))
     if kind == "spring":
-        v = 1.0 - math.exp(-7.5 * t) * math.cos(7.5 * t)
-        return 0.0 if v < 0.0 else (1.0 if v > 1.0 else v)
+        # Critically damped spring, normalized to the selected duration. A
+        # clamped overshooting spring used to terminate at t = pi / 15.
+        x = 7.5 * t
+        return (1.0 - (1.0 + x) * math.exp(-x)) / (1.0 - 8.5 * math.exp(-7.5))
     u = 1.0 - t
     return 1.0 - u * u * u
+
+
+def _smooth_opacity(level: float, target: float, dt: float) -> float:
+    if abs(target - level) <= 0.005:
+        return target
+    return target + (level - target) * math.exp(-18.0 * dt)
 
 
 def compute_edge_distance(cursor: tuple[int, int], mon: Box, edge: str) -> int:
@@ -263,8 +273,12 @@ class TaskbarTrack:
     last_alpha: int = -1
     last_rgn_key: tuple | None = None
     bridge_hwnd: int = 0
+    dpi: int = 0
+    layout_ready_at: float = 0.0
+    bridge_ready_at: float = 0.0
     last_bridge_rect: tuple[int, int, int, int] | None = None
     icon_hover_smooth: float = 1.0
+    preview: TaskbarPreview = field(default_factory=TaskbarPreview)
     glow: EdgeGlowOverlay = field(default_factory=EdgeGlowOverlay)
     veil: TaskbarGlassVeil = field(default_factory=TaskbarGlassVeil)
 
@@ -328,6 +342,9 @@ class TaskbarEngine:
 
         # Timers & caches to avoid redundant Win32 syscalls
         self._last_scan_time: float = 0.0
+        self._last_tick_time: float = 0.0
+        self._last_cursor: tuple[int, int] | None = None
+        self._motion_until = 0.0
         self._last_popup_check_time: float = 0.0
         self._last_window_check_time: float = 0.0
         self._last_workarea_check_time: float = 0.0
@@ -514,20 +531,24 @@ class TaskbarEngine:
                     self.log(f"引擎帧异常已自动恢复: {type(exc).__name__}")
                     animating, near_edge = False, False
 
-                if animating:
+                moving = t0 < self._motion_until
+                if animating or (near_edge and moving):
                     # Native high-refresh animation (up to 240Hz -> 4.16ms step)
                     dt_target = 1.0 / self._target_anim_hz
                     elapsed = time.perf_counter() - t0
                     rem = dt_target - elapsed
                     if rem > 0.0003:
                         sleeper.sleep(rem)
-                elif near_edge:
-                    # Responsive 90Hz edge sensor when cursor is near the docked edge
+                elif near_edge or moving:
+                    # Keep tracking a rapid approach even outside the edge strip.
                     elapsed = time.perf_counter() - t0
-                    sleeper.sleep(max(0.002, 0.011 - elapsed))
+                    sleeper.sleep(0.011 - elapsed)
                 else:
-                    # Deep power-saving idle (22Hz, ~0.0% CPU)
-                    self._stop_event.wait(0.045)
+                    # Keep the idle paint/poll cadence, but wake sooner on the
+                    # first movement toward the taskbar after a long pause.
+                    for _ in range(3):
+                        if self._stop_event.wait(.015) or get_cursor_pos() != self._last_cursor:
+                            break
         finally:
             sleeper.close()
             self._unregister_hotkey()
@@ -576,6 +597,7 @@ class TaskbarEngine:
             self._hotkey_registered = False
 
     def _scan_taskbars(self) -> None:
+        now = time.perf_counter()
         monitors = enum_monitors()
         mon_map = {m.hmonitor: m for m in monitors}
         found_hwnds: list[tuple[int, bool]] = []
@@ -598,30 +620,38 @@ class TaskbarEngine:
             self._monitors = monitors
             for stale_h in list(self._tracks.keys()):
                 if stale_h not in active_set or not user32.IsWindow(stale_h):
+                    self._tracks[stale_h].preview.reset()
                     self._tracks[stale_h].glow.destroy()
                     self._tracks[stale_h].veil.destroy()
                     del self._tracks[stale_h]
 
             for h, is_primary in found_hwnds:
                 tb_box = get_window_box(h)
-                if not tb_box or tb_box.width <= 0 or tb_box.height <= 0:
-                    continue
                 hmon = int(user32.MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) or 0)
-                mon = mon_map.get(hmon) or (monitors[0] if monitors else None)
-                if not mon:
+                mon = mon_map.get(hmon)
+                existing = self._tracks.get(h)
+                # Explorer can expose a placeholder HWND, an off-screen box or
+                # a square during login, DPI changes and monitor hot-plugging.
+                if (not mon or not tb_box or min(tb_box.width, tb_box.height) < 16
+                        or not mon.full.intersects(tb_box)
+                        or max(tb_box.width, tb_box.height) < 2 * min(tb_box.width, tb_box.height)):
+                    if existing:
+                        existing.preview.reset()
+                        existing.veil.invalidate_capture()
+                        existing.veil.hide()
+                        existing.glow.hide()
+                        existing.layout_ready_at = math.inf
                     continue
                 edge = detect_edge(mon.full, tb_box)
                 docked_work = compute_docked_work_area(mon.full, tb_box, edge)
                 if is_primary:
                     self._primary_docked_work = docked_work
 
-                existing = self._tracks.get(h)
-                raw_bridge = user32.FindWindowExW(
-                    h, None, "Windows.UI.Composition.DesktopWindowContentBridge", None
-                )
+                raw_bridge = user32.FindWindowExW(h, None, BRIDGE_CLASS, None)
                 bridge_h = int(raw_bridge) if raw_bridge else 0
+                dpi = user32.GetDpiForWindow(h)
+                ex = user32.GetWindowLongW(h, GWL_EXSTYLE)
                 if existing is None:
-                    ex = user32.GetWindowLongW(h, GWL_EXSTYLE)
                     is_vis = bool(user32.IsWindowVisible(h))
                     init_p = 1.0 if (is_vis or not self.config.enabled) else 0.0
                     tr = TaskbarTrack(
@@ -637,6 +667,8 @@ class TaskbarEngine:
                         anim_start_progress=init_p,
                         anim_target=init_p,
                         bridge_hwnd=bridge_h,
+                        dpi=dpi,
+                        layout_ready_at=now + 0.08,
                         is_shown_win32=is_vis,
                         is_layered_win32=bool(ex & WS_EX_LAYERED),
                         is_clickthrough_win32=bool(ex & WS_EX_TRANSPARENT),
@@ -650,20 +682,40 @@ class TaskbarEngine:
                         existing.edge != edge
                         or existing.tb_box != tb_box
                         or existing.mon_full != mon.full
+                        or existing.hmonitor != mon.hmonitor
+                        or existing.dpi != dpi
+                        or existing.bridge_hwnd != bridge_h
+                        or existing.layout_ready_at == math.inf
                     ):
                         if existing.edge != edge:
                             self.log(f"检测到任务栏切换至{EDGE_LABELS_ZH.get(edge, edge)}停靠")
                         existing.last_rgn_key = None
                         existing.last_bridge_rect = None
+                        existing.layout_ready_at = now + 0.08
+                        existing.last_alpha = -1
+                        existing.preview.reset()
+                        existing.veil.invalidate_capture()
+                        existing.veil.hide()
+                        existing.glow.hide()
+                        existing.is_layered_win32 = bool(ex & WS_EX_LAYERED)
+                        existing.is_clickthrough_win32 = bool(ex & WS_EX_TRANSPARENT)
                         existing.is_cloaked_hidden = False
                         existing.applied_work_area = None
+                    elif (existing.is_layered_win32 != bool(ex & WS_EX_LAYERED)
+                          or existing.is_clickthrough_win32 != bool(ex & WS_EX_TRANSPARENT)):
+                        # Explorer may recreate only the layered surface at login.
+                        existing.is_layered_win32 = bool(ex & WS_EX_LAYERED)
+                        existing.is_clickthrough_win32 = bool(ex & WS_EX_TRANSPARENT)
+                        existing.last_alpha = -1
+                        existing.last_rgn_key = None
+                        existing.is_cloaked_hidden = False
                     existing.hmonitor = mon.hmonitor
                     existing.mon_full = mon.full
                     existing.tb_box = tb_box
                     existing.edge = edge
                     existing.docked_work = docked_work
-                    if bridge_h:
-                        existing.bridge_hwnd = bridge_h
+                    existing.dpi = dpi
+                    existing.bridge_hwnd = bridge_h
 
     def _is_shell_popup_open_fast(self) -> bool:
         """O(1) popup detector (~0.05ms, 0 EnumWindows!)."""
@@ -958,12 +1010,26 @@ class TaskbarEngine:
         self._work_area_expanded = any_expanded
 
     def _tick(self, now: float) -> tuple[bool, bool]:
+        dt = min(0.065, now - self._last_tick_time) if self._last_tick_time else 1 / 90
+        self._last_tick_time = now
         # Check if any track is currently mid-animation so we skip heavy background polls!
         currently_animating = any(
             abs(t.progress - t.anim_target) > 0.001 for t in self._tracks.values()
         )
 
-        if not currently_animating and (now - self._last_scan_time >= 2.0):
+        # Watch the actual parent even during an animation. Explorer may replace
+        # just the bridge without broadcasting TaskbarCreated or resizing the bar.
+        dirty = any(
+            tr.layout_ready_at != math.inf and (
+                get_window_box(tr.hwnd) != tr.tb_box
+                or user32.GetDpiForWindow(tr.hwnd) != tr.dpi
+                or (tr.bridge_hwnd and user32.GetParent(tr.bridge_hwnd) != tr.hwnd)
+            ) for tr in self._tracks.values()
+        )
+        waiting = not self._tracks or any(
+            not tr.bridge_hwnd or tr.layout_ready_at == math.inf for tr in self._tracks.values()
+        )
+        if dirty or now - self._last_scan_time >= (0.12 if waiting else 2.0):
             self._scan_taskbars()
             self._last_scan_time = now
 
@@ -1016,7 +1082,7 @@ class TaskbarEngine:
             )
         )
         manual_pinned = self._manual_pinned
-        tracks = list(self._tracks.values())
+        tracks = [tr for tr in self._tracks.values() if now >= tr.layout_ready_at]
 
         if not tracks:
             return False, False
@@ -1049,6 +1115,9 @@ class TaskbarEngine:
             self._last_window_check_time = now
 
         cursor = get_cursor_pos()
+        if cursor != self._last_cursor:
+            self._last_cursor = cursor
+            self._motion_until = now + 0.09
         dragging_lmb = key_pressed(VK_LBUTTON)
         any_animating = False
         near_edge = False
@@ -1065,6 +1134,11 @@ class TaskbarEngine:
         self._last_material_sig = mat_sig
 
         for tr in tracks:
+            preview_active = tr.preview.sync(
+                tr.hwnd, tr.mon_full, tr.tb_box, tr.active_box, tr.edge,
+                tr.last_bridge_rect if tr.progress > 0.15 else None, cursor,
+            )
+            keep_open = popup_active or (protect_popups and preview_active)
             dist = compute_edge_distance(cursor, tr.mon_full, tr.edge)
             if dist < (340 if glow_on else 260):
                 near_edge = True
@@ -1081,7 +1155,7 @@ class TaskbarEngine:
                 tr.reason = "快捷键锁定显现"
                 tr.hover_enter_time = None
                 tr.leave_time = None
-            elif popup_active:
+            elif keep_open:
                 desired = 1.0
                 tr.reason = "交互保护 · 系统弹窗活跃"
                 tr.leave_time = None
@@ -1108,7 +1182,7 @@ class TaskbarEngine:
                     desired = 0.0
                     tr.reason = "全屏应用防误触"
                     tr.hover_enter_time = None
-                elif tr.progress > 0.15:
+                elif tr.progress > 0.15 or tr.anim_target > 0.5:
                     if in_bar or in_trigger or (dragging_lmb and hit_box.contains(cursor[0], cursor[1], margin=32)):
                         desired = 1.0
                         tr.leave_time = None
@@ -1150,34 +1224,33 @@ class TaskbarEngine:
                             else f"已隐藏 · 监听{EDGE_LABELS_ZH.get(tr.edge, '')}边缘"
                         )
 
-            if abs(desired - tr.anim_target) > 0.001:
+            # Sample the in-flight transition before reversing it. This also
+            # avoids dropping the final few pixels at high refresh rates.
+            if (tr.anim_target > tr.progress and tr.veil.waiting_for_glass
+                    and not tr.veil.has_live_liquid_icons and not tr.veil.native_fallback):
+                # Don't spend the reveal animation waiting on the first DIB.
+                tr.anim_start_time += dt
+            if tr.progress != tr.anim_target:
+                t = min(1.0, (now - tr.anim_start_time) / anim_duration)
+                tr.progress = tr.anim_target if t >= 1.0 else (
+                    tr.anim_start_progress + (tr.anim_target - tr.anim_start_progress)
+                    * apply_easing(t, anim_easing)
+                )
+            if desired != tr.anim_target:
                 tr.anim_start_progress = tr.progress
                 tr.anim_target = desired
                 tr.anim_start_time = now
-
-            if abs(tr.progress - tr.anim_target) > 0.001:
-                if anim_style == "instant":
-                    tr.progress = tr.anim_target
-                else:
-                    raw_t = min(1.0, (now - tr.anim_start_time) / anim_duration)
-                    eased = apply_easing(raw_t, anim_easing)
-                    tr.progress = tr.anim_start_progress + (
-                        tr.anim_target - tr.anim_start_progress
-                    ) * eased
-                    if raw_t >= 1.0:
-                        tr.progress = tr.anim_target
-                    else:
-                        any_animating = True
+            if anim_style == "instant":
+                tr.progress = tr.anim_target
+            moving = tr.progress != tr.anim_target
 
             # Smooth icon hover brightness wake when idle_dim is enabled
             hit_box_h = tr.active_box if tr.active_box.width > 0 else tr.tb_box
             in_tb_hover = hit_box_h.contains(cursor[0], cursor[1], margin=24)
-            target_h_opac = 1.0 if (not idle_dim or in_tb_hover or popup_active) else max(0.25, min(1.0, idle_opac))
-            if abs(target_h_opac - tr.icon_hover_smooth) > 0.005:
-                tr.icon_hover_smooth += (target_h_opac - tr.icon_hover_smooth) * 0.18
-                any_animating = True
-            else:
-                tr.icon_hover_smooth = target_h_opac
+            target_h_opac = 1.0 if (not idle_dim or in_tb_hover or keep_open) else max(0.25, min(1.0, idle_opac))
+            tr.icon_hover_smooth = _smooth_opacity(tr.icon_hover_smooth, target_h_opac, dt)
+            moving |= tr.icon_hover_smooth != target_h_opac and tr.progress > 0.005
+            any_animating |= moving
 
             # Clear & Starry/Acrylic modes blend against Veil underlay; Liquid Glass uses pure optical refraction!
             eff_opacity = tb_opacity * tr.icon_hover_smooth
@@ -1204,10 +1277,11 @@ class TaskbarEngine:
                 sync_icons=sync_icons,
                 rim_glow=rim_glow,
                 mat_changed=mat_changed,
-                is_animating=any_animating,
+                is_animating=moving,
                 cursor_pos=cursor,
                 now=now,
             )
+            near_edge |= tr.veil.waiting_for_glass
 
             # Hardware-alpha GDI-cached Edge Peek Glow (~0.015ms!)
             if enabled and glow_on and tr.progress < 0.85 and not (tr.is_fullscreen and fs_guard):
@@ -1245,6 +1319,33 @@ class TaskbarEngine:
             self._publish_snapshot(cursor)
 
         return any_animating, near_edge
+
+    def _sync_bridge(self, tr: TaskbarTrack, want: tuple[int, int, int, int], now: float) -> bool:
+        """Only publish geometry read back from Explorer, including while hidden."""
+        bridge = tr.bridge_hwnd
+        if not bridge or user32.GetParent(bridge) != tr.hwnd:
+            tr.last_bridge_rect = None
+            return False
+        x, y, w, h = want
+        left, top = tr.tb_box.left + x, tr.tb_box.top + y
+        target = Box(left, top, left + w, top + h)
+        current = get_window_box(bridge)
+        if current != target or tr.last_bridge_rect != want:
+            tr.preview.reset()
+            tr.veil.invalidate_capture()
+            tr.last_bridge_rect = None
+        if current != target:
+            if not current or not current.width or not current.height or is_window_hung(tr.hwnd):
+                return False
+            if not user32.SetWindowPos(bridge, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE):
+                return False
+            if get_window_box(bridge) != target:
+                return False
+            # The HWND moves synchronously but XAML can still be painting the
+            # previous, full-length arrangement for a compositor frame.
+            tr.bridge_ready_at = now + 0.032
+        tr.last_bridge_rect = want
+        return now >= tr.bridge_ready_at
 
     def _apply_taskbar_visuals(
         self,
@@ -1367,6 +1468,9 @@ class TaskbarEngine:
                 tr.mon_full.bottom,
             )
 
+        # Explorer can revert a hidden bridge to its original length. Correct
+        # it here so Windows chooses the right icon size before the next reveal.
+        bridge_ready = self._sync_bridge(tr, want_bridge, now)
         if p <= 0.005:
             tr.veil.hide()
             if not tr.is_cloaked_hidden:
@@ -1395,7 +1499,7 @@ class TaskbarEngine:
         veil_alpha_f = alpha_f
         # In Liquid Glass mode, hide Shell_TrayWnd's opaque gray XAML slab (alpha=2 stays 100% clickable!)
         # while our optical lens overlay renders the real refracted desktop + razor-sharp unmixed icons!
-        if mat_mode == "liquid_glass":
+        if mat_mode == "liquid_glass" and bridge_ready and not tr.veil.native_fallback:
             alpha_u8 = 2
         else:
             alpha_u8 = max(1, min(255, int(round(alpha_f * 255))))
@@ -1405,6 +1509,9 @@ class TaskbarEngine:
 
         custom_geom = float_round or (thick_pct < 0.995) or (eff_len_inset > 0)
         use_clip = (anim_style in ("curtain", "hybrid") and p < 0.995) or custom_geom
+        if not bridge_ready and tr.last_bridge_rect is None:
+            use_clip = False
+            tr.active_box = tr.tb_box
         rgn_key: tuple | None = None
         veil_clip: tuple[int, int, int, int, int] | None = None
         if use_clip:
@@ -1479,32 +1586,9 @@ class TaskbarEngine:
             tr.is_cloaked_hidden = False
             tr.is_shown_win32 = True
 
-        # Enforce XAML DesktopWindowContentBridge capsule bounds AFTER Shell_TrayWnd is visible
-        # (explorer.exe snaps the bridge back once asynchronously after resize/show; checking actual
-        # GetWindowRect costs ~0.4us and locks XAML reflow stably after 2 calls with zero churn!)
-        if tr.bridge_hwnd and user32.IsWindow(tr.bridge_hwnd):
-            br_box = get_window_box(tr.bridge_hwnd)
-            actual_rel = (
-                (
-                    br_box.left - tr.tb_box.left,
-                    br_box.top - tr.tb_box.top,
-                    br_box.width,
-                    br_box.height,
-                )
-                if br_box is not None
-                else None
-            )
-            if actual_rel != want_bridge:
-                user32.SetWindowPos(
-                    tr.bridge_hwnd,
-                    None,
-                    want_bridge[0],
-                    want_bridge[1],
-                    want_bridge[2],
-                    want_bridge[3],
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )
-                tr.last_bridge_rect = want_bridge
+        if not bridge_ready and (mat_mode == "liquid_glass" or custom_geom):
+            tr.veil.hide()
+            return
 
         # Update synchronized dual-plane Liquid Glass / Van Gogh Oil-Painting TaskbarGlassVeil!
         tr.veil.update(
@@ -1531,14 +1615,9 @@ class TaskbarEngine:
             liquid_refraction=liq_refr,
             liquid_frost=liq_frost,
             cursor_pos=cursor_pos,
-            bridge_rect=want_bridge,
+            bridge_rect=tr.last_bridge_rect,
+            bridge_hwnd=tr.bridge_hwnd,
         )
-        # Fail-safe: if PrintWindow hasn't yielded icons yet on initial frame, keep native taskbar visible
-        if mat_mode == "liquid_glass" and not tr.veil.has_live_liquid_icons:
-            fb_a = max(1, min(255, int(round(veil_alpha_f * 255))))
-            user32.SetLayeredWindowAttributes(hwnd, 0, fb_a, LWA_ALPHA)
-            tr.last_alpha = fb_a
-
         if not is_animating:
             if mat_mode not in ("native", "starry", "liquid_glass"):
                 if mat_changed or (now - tr.last_material_apply >= 0.65):
@@ -1554,6 +1633,7 @@ class TaskbarEngine:
             docked = self._primary_docked_work
 
         for tr in tracks:
+            tr.preview.reset()
             try:
                 tr.glow.destroy()
             except Exception:
@@ -1564,7 +1644,7 @@ class TaskbarEngine:
                 pass
             if user32.IsWindow(tr.hwnd):
                 try:
-                    if tr.bridge_hwnd and user32.IsWindow(tr.bridge_hwnd):
+                    if tr.bridge_hwnd and user32.GetParent(tr.bridge_hwnd) == tr.hwnd:
                         user32.SetWindowPos(
                             tr.bridge_hwnd,
                             None,

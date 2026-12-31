@@ -231,6 +231,7 @@ class DockVeilApp:
             on_show_window=self.request_show_window,
             on_action=self._enqueue_tray_command,
             get_menu_state=self._build_tray_menu_state,
+            on_taskbar_created=self.engine.force_rescan,
         )
 
     # --- Thread-safe external / Tray hooks ---

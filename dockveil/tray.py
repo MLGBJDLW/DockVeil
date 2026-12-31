@@ -243,11 +243,13 @@ class TrayController:
         on_show_window: Callable[[], None],
         on_action: Callable[[int], None],
         get_menu_state: Callable[[], dict],
+        on_taskbar_created: Callable[[], None] | None = None,
     ) -> None:
         self._on_toggle_window = on_toggle_window
         self._on_show_window = on_show_window
         self._on_action = on_action
         self._get_menu_state = get_menu_state
+        self._on_taskbar_created = on_taskbar_created
 
         self._hwnd: int = 0
         self._thread: threading.Thread | None = None
@@ -517,6 +519,8 @@ class TrayController:
             elif self._wm_taskbar_created and msg == self._wm_taskbar_created:
                 # explorer.exe restarted -> immediately re-add our Starry Night tray icon!
                 self._register_tray_icon()
+                if self._on_taskbar_created:
+                    self._on_taskbar_created()
                 return 0
             elif msg == WM_CLOSE:
                 self._remove_tray_icon()

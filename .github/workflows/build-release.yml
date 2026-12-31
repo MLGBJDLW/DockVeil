@@ -33,6 +33,14 @@ jobs:
           python -m py_compile @pyFiles
           Write-Host "Verified $($pyFiles.Count) Python files cleanly."
 
+      - name: Test taskbar layout, previews and glass rendering
+        shell: pwsh
+        run: |
+          $deps = Get-Content requirements.txt | Where-Object { $_ -match '^(numpy|pillow)\b' }
+          python -m pip install --disable-pip-version-check @deps
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests -v
+
       - name: Locate MinGW-w64 toolchain and compile DockVeil.exe
         shell: pwsh
         run: |

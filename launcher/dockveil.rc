@@ -3,8 +3,8 @@
 1 ICON "../assets/logo.ico"
 
 1 VERSIONINFO
-FILEVERSION 2,2,0,0
-PRODUCTVERSION 2,2,0,0
+FILEVERSION 2,2,1,0
+PRODUCTVERSION 2,2,1,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -17,12 +17,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "DockVeil Studio\0"
             VALUE "FileDescription",  "DockVeil\0"
-            VALUE "FileVersion",      "2.2.0.0\0"
+            VALUE "FileVersion",      "2.2.1.0\0"
             VALUE "InternalName",     "DockVeil.exe\0"
             VALUE "LegalCopyright",   "Copyright (C) 2026 DockVeil\0"
             VALUE "OriginalFilename", "DockVeil.exe\0"
             VALUE "ProductName",      "DockVeil 星夜任务栏控制器\0"
-            VALUE "ProductVersion",   "2.2.0.0\0"
+            VALUE "ProductVersion",   "2.2.1.0\0"
         END
     END
     BLOCK "VarFileInfo"

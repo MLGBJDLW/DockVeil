@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import math
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -19,12 +20,12 @@ from .edge_glow import (
     SIZE,
     ULW_ALPHA,
 )
+from .glass_capture import CaptureSurfaces, GlassLayout
+from .icon_matte import IconMatte, extract_icons
 from .win32_api import (
     Box,
     HWND_TOPMOST,
     POINT,
-    PW_RENDERFULLCONTENT,
-    SRCCOPY,
     SW_HIDE,
     SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE,
@@ -411,40 +412,45 @@ def _build_starry_oil_layers(
     )
 
 
-def _fast_box_blur_rgb(img: np.ndarray, radius: int) -> np.ndarray:
-    """O(1)-per-pixel 2-pass separable box blur via cumulative sum (~0.28ms on taskbar strip!)."""
-    if radius <= 0:
-        return img
-    r = int(radius)
-    w_k = float(2 * r + 1)
-    out = img
-    for _ in range(2):
-        # Horizontal pass
-        pad_h = np.pad(out, ((0, 0), (r + 1, r), (0, 0)), mode="edge")
-        pad_h[:, 0, :] = 0.0
-        cs_h = np.cumsum(pad_h, axis=1, dtype=np.float32)
-        out = (cs_h[:, 2 * r + 1 :, :] - cs_h[:, : -(2 * r + 1), :]) / w_k
-        # Vertical pass
-        pad_v = np.pad(out, ((r + 1, r), (0, 0), (0, 0)), mode="edge")
-        pad_v[0, :, :] = 0.0
-        cs_v = np.cumsum(pad_v, axis=0, dtype=np.float32)
-        out = (cs_v[2 * r + 1 :, :, :] - cs_v[: -(2 * r + 1), :, :]) / w_k
-    return out
+def _box_blur(image: np.ndarray, radius: int, passes: int = 1) -> np.ndarray:
+    """Separable float32 box filter with edge replication, on planar pixels."""
+    r = radius
+    if r <= 0:
+        return image
+    width = 2*r + 1
+    if r > 5:
+        # Keep cost independent of the radius on the heaviest frost settings.
+        for _ in range(passes):
+            for axis in (-1, -2):
+                pads = [(0, 0)] * image.ndim
+                pads[axis] = (r + 1, r)
+                sums = np.pad(image, pads, mode="edge")
+                sums.swapaxes(-1, axis)[..., 0] = 0
+                np.cumsum(sums, axis=axis, out=sums)
+                line = sums.swapaxes(-1, axis)
+                image = ((line[..., width:] - line[..., :-width]) / width).swapaxes(axis, -1)
+        return image
 
+    # For short kernels, sum contiguous spans. The padding separates rows
+    # and color planes, so wraparound never reaches a visible sample.
+    padded = np.empty((*image.shape[:-2], image.shape[-2]+2*r, image.shape[-1]+2*r), np.float32)
+    padded[..., r:-r, r:-r] = image
+    scratch = np.empty_like(padded)
+    for _ in range(passes):
+        padded[..., :r, r:-r] = padded[..., r:r+1, r:-r]
+        padded[..., -r:, r:-r] = padded[..., -r-1:-r, r:-r]
+        padded[..., :r] = padded[..., r:r+1]
+        padded[..., -r:] = padded[..., -r-1:-r]
+        for step in (1, padded.shape[-1]):
+            src, dst = padded.ravel(), scratch.ravel()
+            dst[:] = src
+            for d in range(step, (r+1)*step, step):
+                dst[d:] += src[:-d]
+                dst[:-d] += src[d:]
+            dst /= width
+            padded, scratch = scratch, padded
+    return padded[..., r:-r, r:-r]
 
-def _fast_box_blur_2d(plane: np.ndarray, radius: int) -> np.ndarray:
-    if radius <= 0:
-        return plane
-    r = int(radius)
-    w_k = float(2 * r + 1)
-    pad_h = np.pad(plane, ((0, 0), (r + 1, r)), mode="edge")
-    pad_h[:, 0] = 0.0
-    cs_h = np.cumsum(pad_h, axis=1, dtype=np.float32)
-    tmp = (cs_h[:, 2 * r + 1 :] - cs_h[:, : -(2 * r + 1)]) / w_k
-    pad_v = np.pad(tmp, ((r + 1, r), (0, 0)), mode="edge")
-    pad_v[0, :] = 0.0
-    cs_v = np.cumsum(pad_v, axis=0, dtype=np.float32)
-    return (cs_v[2 * r + 1 :, :] - cs_v[: -(2 * r + 1), :]) / w_k
 
 
 class _LiquidLensPrebake:
@@ -461,31 +467,20 @@ class _LiquidLensPrebake:
         "th",
         "pad_x",
         "pad_y",
-        "grid_x",
-        "grid_y",
-        "off_rx",
-        "off_ry",
-        "off_gx",
-        "off_gy",
-        "off_bx",
-        "off_by",
+        "maps",
+        "indices",
+        "along",
+        "alpha",
         "glass_cov",
         "spec_add_bgr",
         "rim_receptor",
         "ext_premul_bgra",
     )
 
-    def __init__(
-        self,
-        cap_w: int,
-        cap_h: int,
-        edge: str,
-        radius: int,
-        floating_rounded: bool,
-        refraction: float,
-    ) -> None:
-        cap_w = max(16, cap_w)
-        cap_h = max(16, cap_h)
+    def __init__(self, layout: GlassLayout) -> None:
+        cap_w, cap_h = layout.capsule.width, layout.capsule.height
+        edge, radius = layout.edge, layout.radius
+        floating_rounded, refraction = layout.rounded, layout.refraction
         vertical = edge in ("left", "right")
         refr = max(0.30, min(1.75, float(refraction)))
 
@@ -497,9 +492,7 @@ class _LiquidLensPrebake:
         self.th = th
 
         Y, X = np.mgrid[0:th, 0:tw].astype(np.float32)
-        self.grid_x = X.astype(np.int32)
-        self.grid_y = Y.astype(np.int32)
-
+        self.along = np.linspace(0., 1., th if vertical else tw, dtype=np.float32)
         cx0 = tw * 0.5
         cy0 = th * 0.5
         hw = cap_w * 0.5
@@ -543,12 +536,16 @@ class _LiquidLensPrebake:
         dy_g = (dome_disp_y - ny * bevel_mag) * glass_cov
 
         # Real physical RGB Chromatic Dispersion (different refractive index for R, G, B!)
-        self.off_rx = np.round(dx_g * 0.76).astype(np.int32)
-        self.off_ry = np.round(dy_g * 0.76).astype(np.int32)
-        self.off_gx = np.round(dx_g * 1.00).astype(np.int32)
-        self.off_gy = np.round(dy_g * 1.00).astype(np.int32)
-        self.off_bx = np.round(dx_g * 1.26).astype(np.int32)
-        self.off_by = np.round(dy_g * 1.26).astype(np.int32)
+        bg = layout.background
+        gx = X.astype(np.int32) + (layout.capsule.left - self.pad_x - bg.left)
+        gy = Y.astype(np.int32) + (layout.capsule.top - self.pad_y - bg.top)
+        self.maps = [
+            (np.clip(gx + np.rint(dx_g * scale).astype(np.int32), 0, bg.width - 1),
+             np.clip(gy + np.rint(dy_g * scale).astype(np.int32), 0, bg.height - 1))
+            for scale in (1.26, 1., .76)
+        ]
+
+        self.indices = [(y * bg.width + x).astype(np.intp) for x, y in self.maps]
 
         # 2. Pure Transparent Wet-Glass Specular Highlights (ZERO milky interior fill!)
         sin_th = np.clip((t_rim ** 1.45) * 0.96, 0.0, 0.975)
@@ -579,7 +576,7 @@ class _LiquidLensPrebake:
         add_b = add_w + ice_bounce * 118.0
         add_g = add_w + ice_bounce * 102.0
         add_r = add_w + ice_bounce * 74.0
-        self.spec_add_bgr = np.stack([add_b, add_g, add_r], axis=-1).astype(np.float32)
+        self.spec_add_bgr = np.stack([add_b, add_g, add_r])
 
         # Receptor along rim & inner caustic for live cursor specular wave
         self.rim_receptor = (
@@ -605,7 +602,138 @@ class _LiquidLensPrebake:
             ext[..., 1] = (10.0 * (1.0 - cm) + 225.0 * cm) * af_e
             ext[..., 2] = (8.0 * (1.0 - cm) + 195.0 * cm) * af_e
             ext[..., 3] = tot_ea
-        self.ext_premul_bgra = ext
+        self.ext_premul_bgra = np.ascontiguousarray(ext[..., :3].transpose(2, 0, 1))
+        self.alpha = np.clip(glass_cov * 255 + ext[..., 3], 0, 255).astype(np.uint8)
+
+
+class _RefractedDesktop:
+    """Static ray tracing for one full-resolution desktop sample."""
+
+    def __init__(self, layout: GlassLayout, lens: _LiquidLensPrebake, raw: np.ndarray):
+        self.lens = lens
+        self.layout = layout
+        image = np.ascontiguousarray(raw[..., :3].transpose(2, 0, 1), dtype=np.float32)
+        if layout.frost > 0.02:
+            radius = max(1, round(1 + layout.frost * 11))
+            mix = min(1., .22 + .78 * layout.frost)
+            image = image * (1 - mix) + _box_blur(image, radius, passes=2) * mix
+        self.source = image
+        self.rgb = np.empty((3, lens.th, lens.tw), np.float32)
+        for plane, channel, indices in zip(self.rgb, self.source, lens.indices):
+            np.take(channel, indices, out=plane, mode="clip")
+        self.luma = self._polish(self.rgb, lens.spec_add_bgr)
+
+    @staticmethod
+    def _polish(planes, specular):
+        light = .114 * planes[0] + .587 * planes[1] + .299 * planes[2]
+        planes -= light
+        planes *= 1.14
+        planes += light
+        planes += specular
+        return light
+
+    def render(self, icons: IconMatte, cursor: tuple[int, int] | None) -> np.ndarray:
+        lens, cap = self.lens, self.layout.capsule
+        glass = self.rgb.copy()
+        luma = self.luma
+        px, py = lens.pad_x, lens.pad_y
+        if cursor:
+            cx, cy = cursor
+            dist = math.hypot(max(0, cap.left-cx, cx-cap.right), max(0, cap.top-cy, cy-cap.bottom))
+            lx, ly = cx - cap.left + px, cy - cap.top + py
+            if dist < 75:
+                # Only the two dispersed channels in the ripple patch change.
+                x0, x1 = max(0, lx-48), min(lens.tw, lx+48)
+                y0, y1 = max(0, ly-48), min(lens.th, ly+48)
+                if x1 > x0 + 2 and y1 > y0 + 2:
+                    patch = np.s_[y0:y1, x0:x1]
+                    dx = np.arange(x0-lx, x1-lx, dtype=np.float32)[None, :]
+                    dy = np.arange(y0-ly, y1-ly, dtype=np.float32)[:, None]
+                    ripple = np.exp(-(dx*dx + dy*dy) / (2 * 22**2)) * (
+                        .32 * max(.30, self.layout.refraction) * (1 - dist/75)
+                    )
+                    rx, ry = np.rint(-dx*ripple).astype(np.int32), np.rint(-dy*ripple).astype(np.int32)
+                    area = glass[:, y0:y1, x0:x1]
+                    for i in (1, 0):
+                        x, y = lens.maps[i]
+                        if i == 0:
+                            rx, ry = rx*5//4, ry*5//4
+                        sx = np.clip(x[patch] + rx, 0, self.source.shape[2]-1)
+                        sy = np.clip(y[patch] + ry, 0, self.source.shape[1]-1)
+                        area[i] = self.source[i, sy, sx]
+                    x, y = lens.maps[2]
+                    area[2] = self.source[2, y[patch], x[patch]]
+                    luma = luma.copy()
+                    luma[patch] = self._polish(area, lens.spec_add_bgr[:, y0:y1, x0:x1])
+            if dist < 180:
+                vertical = self.layout.vertical
+                u = (ly if vertical else lx) / len(lens.along)
+                strength = (1 - dist/180) ** 1.3 * 115
+                weights = np.exp(-.5 * (((lens.along-u)/.12)**2)) * strength
+                glint = lens.rim_receptor * (weights[:, None] if vertical else weights[None, :])
+                for plane, gain in zip(glass, (1.05, 1.02, .98)):
+                    plane += glint * gain
+
+        np.clip(glass, 0., 255., out=glass)
+        view = np.s_[py:py+cap.height, px:px+cap.width]
+        backdrop = luma[view] * icons.backdrop_weight + icons.backdrop_light
+        lift = np.clip((122 - _box_blur(backdrop, 4)) / 44, 0, 1)
+        for i, plane in enumerate(glass):
+            inner = plane[view]
+            inner *= icons.transmission
+            inner += icons.premul[i] + lift * icons.ink_lift[i]
+            plane *= lens.glass_cov
+            plane += lens.ext_premul_bgra[i]
+
+        out = np.empty((lens.th, lens.tw, 4), np.uint8)
+        np.clip(glass, 0, 255, out=glass)
+        out[..., :3] = glass.transpose(1, 2, 0)
+        out[..., 3] = lens.alpha
+        return out
+
+
+class _GlassSource:
+    """All mutable pixel buffers and GDI capture operations stay on one worker."""
+
+    def __init__(self):
+        self.surfaces = CaptureSurfaces()
+        self.layout: GlassLayout | None = None
+        self.lens: _LiquidLensPrebake | None = None
+        self.icon_pixels: np.ndarray | None = None
+        self.desktop_pixels: np.ndarray | None = None
+        self.icons: IconMatte | None = None
+        self.desktop: _RefractedDesktop | None = None
+
+    def read(self, layout: GlassLayout, icons: bool, desktop: bool):
+        if self.layout != layout:
+            self.layout = layout
+            self.lens = None
+            self.desktop = self.desktop_pixels = None
+            self.icons = self.icon_pixels = None
+        if not self.surfaces.read(layout, icons, desktop):
+            return None
+        cap = layout.capsule
+        if icons:
+            y, x = cap.top - layout.bar.top, cap.left - layout.bar.left
+            raw = self.surfaces.taskbar.pixels[y:y+cap.height, x:x+cap.width]
+            if raw.shape[:2] != (cap.height, cap.width):
+                return None
+            if self.icons is None or not np.array_equal(raw, self.icon_pixels):
+                matte = extract_icons(raw, layout.vertical, layout.icon_bounds,
+                                      self.icons, self.icon_pixels)
+                if matte is None:
+                    return None
+                self.icons = matte
+                self.icon_pixels = raw.copy()
+        if desktop:
+            raw = self.surfaces.desktop.pixels
+            if self.desktop is None or not np.array_equal(raw, self.desktop_pixels):
+                if self.lens is None:
+                    self.lens = _LiquidLensPrebake(layout)
+                self.desktop = _RefractedDesktop(layout, self.lens, raw)
+                self.desktop_pixels = raw.copy()
+        return self.icons, self.desktop
+
 
 
 class _LayeredGdiPlane:
@@ -695,9 +823,17 @@ class _LayeredGdiPlane:
         self.last_rgn = None
         return self.hwnd
 
-    def upload_dib(self, w: int, h: int, bgra: bytes, screen_dc: int = 0) -> bool:
+    def upload_dib(self, w: int, h: int, bgra: bytes | np.ndarray, screen_dc: int = 0) -> bool:
+        if isinstance(bgra, np.ndarray):
+            if not bgra.flags.c_contiguous or bgra.nbytes != w * h * 4:
+                return False
+            address = bgra.ctypes.data
+        else:
+            if len(bgra) != w * h * 4:
+                return False
+            address = bgra
         if self.mem_dc and self.bits_ptr and self.w == w and self.h == h:
-            ctypes.memmove(self.bits_ptr, bgra, len(bgra))
+            ctypes.memmove(self.bits_ptr, address, w * h * 4)
             self.last_present = None
             return True
         self.free_gdi()
@@ -725,7 +861,7 @@ class _LayeredGdiPlane:
             if not hbmp or not bits_ptr.value:
                 gdi32.DeleteDC(mem_dc)
                 return False
-            ctypes.memmove(bits_ptr.value, bgra, len(bgra))
+            ctypes.memmove(bits_ptr.value, address, w * h * 4)
             self.old_bmp = int(gdi32.SelectObject(mem_dc, hbmp) or 0)
             self.mem_dc = int(mem_dc)
             self.hbmp = int(hbmp)
@@ -760,7 +896,7 @@ class _LayeredGdiPlane:
             sz = SIZE(self.w, self.h)
             pt_src = POINT(0, 0)
             blend = BLENDFUNCTION(AC_SRC_OVER, 0, alpha_u8, AC_SRC_ALPHA)
-            user32.UpdateLayeredWindow(
+            if not user32.UpdateLayeredWindow(
                 hwnd,
                 None,
                 ctypes.byref(pt_dst),
@@ -770,7 +906,10 @@ class _LayeredGdiPlane:
                 0,
                 ctypes.byref(blend),
                 ULW_ALPHA,
-            )
+            ):
+                self.hide()
+                self.last_present = None
+                return
             self.last_present = pstate
 
         if clip_local != self.last_rgn:
@@ -830,486 +969,163 @@ class TaskbarGlassVeil:
         self._pad_y: int = 0
         self._last_z_sync: float = 0.0
 
-        # Real-time Liquid Glass state & persistent GDI capture buffers
-        self.has_live_liquid_icons: bool = False
-        self._lens: _LiquidLensPrebake | None = None
-        self._lens_key: tuple | None = None
-        self._geom_change_time: float = 0.0
-        self._last_pw_time: float = 0.0
-        self._last_refr_time: float = 0.0
-        self._last_cur_pos: tuple[int, int] | None = None
+        self._source: _GlassSource | None = None
+        self._worker: ThreadPoolExecutor | None = None
+        self._pending: Future | None = None
+        self._layout: GlassLayout | None = None
+        self._generation = 0
+        self._pending_generation = 0
+        self._pending_since = 0.0
+        self._frame: tuple[IconMatte, _RefractedDesktop] | None = None
+        self._painted = None
+        self._last_pw_time = self._last_bg_time = 0.0
+        self._last_cursor = None
+        self._tracking_until = self._settle_until = 0.0
+        self._failed_since: float | None = None
+        self.native_fallback = False
 
-        self._pw_dc: int = 0
-        self._pw_bmp: int = 0
-        self._pw_old: int = 0
-        self._pw_bits: int = 0
-        self._pw_size: tuple[int, int] = (0, 0)
+    @property
+    def has_live_liquid_icons(self) -> bool:
+        return self._frame is not None and self._overlay.visible
 
-        self._bg_dc: int = 0
-        self._bg_bmp: int = 0
-        self._bg_old: int = 0
-        self._bg_bits: int = 0
-        self._bg_size: tuple[int, int] = (0, 0)
+    @property
+    def waiting_for_glass(self) -> bool:
+        return self._pending is not None and self._layout is not None
 
-        # Cached unmixed foreground icon planes (cap_h, cap_w)
-        self._icon_bgr: np.ndarray | None = None
-        self._icon_a: np.ndarray | None = None
-        self._icon_dark_ink: np.ndarray | None = None
-        self._icon_shadow_a: np.ndarray | None = None
+    def invalidate_capture(self) -> None:
+        self._generation += 1
+        self._layout = self._frame = self._painted = None
+        self._last_cursor = None
+        self._last_pw_time = self._last_bg_time = 0.0
+        self._failed_since = None
+        self.native_fallback = False
+        if self._worker:
+            self._overlay.hide()
 
-    def _free_capture_buffers(self) -> None:
-        if self._pw_dc:
-            if self._pw_old:
-                gdi32.SelectObject(self._pw_dc, self._pw_old)
-                self._pw_old = 0
-            if self._pw_bmp:
-                gdi32.DeleteObject(self._pw_bmp)
-                self._pw_bmp = 0
-            gdi32.DeleteDC(self._pw_dc)
-            self._pw_dc = 0
-        self._pw_bits = 0
-        self._pw_size = (0, 0)
-
-        if self._bg_dc:
-            if self._bg_old:
-                gdi32.SelectObject(self._bg_dc, self._bg_old)
-                self._bg_old = 0
-            if self._bg_bmp:
-                gdi32.DeleteObject(self._bg_bmp)
-                self._bg_bmp = 0
-            gdi32.DeleteDC(self._bg_dc)
-            self._bg_dc = 0
-        self._bg_bits = 0
-        self._bg_size = (0, 0)
-
-        self._icon_bgr = None
-        self._icon_a = None
-        self._icon_dark_ink = None
-        self._icon_shadow_a = None
-        self.has_live_liquid_icons = False
-
-    def _ensure_pw_buffer(self, w: int, h: int, sdc: int) -> bool:
-        if self._pw_dc and self._pw_bits and self._pw_size == (w, h):
-            return True
-        if self._pw_dc:
-            if self._pw_old:
-                gdi32.SelectObject(self._pw_dc, self._pw_old)
-            if self._pw_bmp:
-                gdi32.DeleteObject(self._pw_bmp)
-            gdi32.DeleteDC(self._pw_dc)
-            self._pw_dc = self._pw_bmp = self._pw_old = self._pw_bits = 0
-        mdc = gdi32.CreateCompatibleDC(sdc)
-        if not mdc:
-            return False
-        bmi = BITMAPINFO()
-        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.bmiHeader.biWidth = w
-        bmi.bmiHeader.biHeight = -h
-        bmi.bmiHeader.biPlanes = 1
-        bmi.bmiHeader.biBitCount = 32
-        bmi.bmiHeader.biCompression = BI_RGB
-        bits = ctypes.c_void_p()
-        hbmp = gdi32.CreateDIBSection(mdc, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(bits), None, 0)
-        if not hbmp or not bits.value:
-            gdi32.DeleteDC(mdc)
-            return False
-        self._pw_old = int(gdi32.SelectObject(mdc, hbmp) or 0)
-        self._pw_dc = int(mdc)
-        self._pw_bmp = int(hbmp)
-        self._pw_bits = int(bits.value)
-        self._pw_size = (w, h)
-        return True
-
-    def _ensure_bg_buffer(self, w: int, h: int, sdc: int) -> bool:
-        if self._bg_dc and self._bg_bits and self._bg_size == (w, h):
-            return True
-        if self._bg_dc:
-            if self._bg_old:
-                gdi32.SelectObject(self._bg_dc, self._bg_old)
-            if self._bg_bmp:
-                gdi32.DeleteObject(self._bg_bmp)
-            gdi32.DeleteDC(self._bg_dc)
-            self._bg_dc = self._bg_bmp = self._bg_old = self._bg_bits = 0
-        mdc = gdi32.CreateCompatibleDC(sdc)
-        if not mdc:
-            return False
-        bmi = BITMAPINFO()
-        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.bmiHeader.biWidth = w
-        bmi.bmiHeader.biHeight = -h
-        bmi.bmiHeader.biPlanes = 1
-        bmi.bmiHeader.biBitCount = 32
-        bmi.bmiHeader.biCompression = BI_RGB
-        bits = ctypes.c_void_p()
-        hbmp = gdi32.CreateDIBSection(mdc, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(bits), None, 0)
-        if not hbmp or not bits.value:
-            gdi32.DeleteDC(mdc)
-            return False
-        self._bg_old = int(gdi32.SelectObject(mdc, hbmp) or 0)
-        self._bg_dc = int(mdc)
-        self._bg_bmp = int(hbmp)
-        self._bg_bits = int(bits.value)
-        self._bg_size = (w, h)
-        return True
+    def _stop_capture(self):
+        self.invalidate_capture()
+        if self._worker:
+            # Finalize the DIBs on their owning thread after its sole in-flight
+            # sample, without blocking animation or Explorer teardown.
+            self._worker.submit(self._source.surfaces.close)
+            self._worker.shutdown(wait=False)
+            self._worker = self._source = self._pending = None
 
     def hide(self) -> None:
+        if self._layout is not None:
+            self.invalidate_capture()
         self._underlay.hide()
         self._overlay.hide()
 
     def destroy(self) -> None:
-        self._free_capture_buffers()
+        self._stop_capture()
         self._underlay.destroy()
         self._overlay.destroy()
         self._cache_key = None
-        self._lens = None
-        self._lens_key = None
 
-    def _extract_taskbar_icons(
-        self,
-        taskbar_hwnd: int,
-        tb_w: int,
-        tb_h: int,
-        cap_left: int,
-        cap_top: int,
-        cap_w: int,
-        cap_h: int,
-        vertical: bool,
-        sdc: int,
-        bridge_rect: tuple[int, int, int, int] | None = None,
-    ) -> bool:
-        """Capture taskbar via PrintWindow & unmix flat XAML slab into pure razor-sharp RGBA icons!"""
-        if tb_w < 16 or tb_h < 16 or not self._ensure_pw_buffer(tb_w, tb_h, sdc):
-            return False
-        if not user32.PrintWindow(taskbar_hwnd, self._pw_dc, PW_RENDERFULLCONTENT):
-            return False
-
-        raw = np.ctypeslib.as_array(
-            (ctypes.c_uint8 * (tb_w * tb_h * 4)).from_address(self._pw_bits)
-        ).reshape((tb_h, tb_w, 4))
-
-        y0 = max(0, min(tb_h - 1, cap_top))
-        y1 = max(y0 + 1, min(tb_h, cap_top + cap_h))
-        x0 = max(0, min(tb_w - 1, cap_left))
-        x1 = max(x0 + 1, min(tb_w, cap_left + cap_w))
-        sl = raw[y0:y1, x0:x1, :3].astype(np.float32)
-        if sl.shape[0] != cap_h or sl.shape[1] != cap_w:
-            padded = np.zeros((cap_h, cap_w, 3), dtype=np.float32)
-            padded[: sl.shape[0], : sl.shape[1], :] = sl
-            sl = padded
-
-        if bridge_rect is not None:
-            bx_r, by_r, bw_r, bh_r = bridge_rect
-            vx0 = max(0, min(cap_w, bx_r - cap_left))
-            vx1 = max(vx0, min(cap_w, bx_r + bw_r - cap_left))
-            vy0 = max(0, min(cap_h, by_r - cap_top))
-            vy1 = max(vy0, min(cap_h, by_r + bh_r - cap_top))
-        else:
-            vx0, vx1, vy0, vy1 = 0, cap_w, 0, cap_h
-
-        sub_sl = sl[vy0:vy1, vx0:vx1]
-        if sub_sl.shape[0] < 8 or sub_sl.shape[1] < 8 or float(np.max(sub_sl)) < 6.0:
-            return False
-
-        # Sample outer margin strips INSIDE valid XAML bridge bounds to detect exact Light/Dark XAML slab color
-        if vertical and sub_sl.shape[1] >= 8:
-            b_samp = np.concatenate(
-                [sub_sl[:, :2].reshape(-1, 3), sub_sl[:, -2:].reshape(-1, 3)], axis=0
-            )
-        elif (not vertical) and sub_sl.shape[0] >= 8:
-            b_samp = np.concatenate(
-                [sub_sl[:2, :].reshape(-1, 3), sub_sl[-2:, :].reshape(-1, 3)], axis=0
-            )
-        else:
-            b_samp = sub_sl[:2, :2].reshape(-1, 3)
-        bg_c = np.median(b_samp, axis=0)
-
-        max_diff = np.max(np.abs(sl - bg_c), axis=-1)
-        chroma = np.max(sl, axis=-1) - np.min(sl, axis=-1)
-        bg_chr = float(np.max(bg_c) - np.min(bg_c))
-        rel_chr = np.maximum(0.0, chroma - bg_chr)
-        signal = np.maximum(max_diff, rel_chr * 1.80)
-
-        icon_a = np.clip((signal - 6.0) / 18.0, 0.0, 1.0)
-        icon_a = np.clip(icon_a * (1.36 - 0.36 * icon_a), 0.0, 1.0)
-
-        # Zero out regions outside DesktopWindowContentBridge (e.g. dome_pad capsule end cushions!)
-        if vy0 > 0:
-            icon_a[:vy0, :] = 0.0
-        if vy1 < cap_h:
-            icon_a[vy1:, :] = 0.0
-        if vx0 > 0:
-            icon_a[:, :vx0] = 0.0
-        if vx1 < cap_w:
-            icon_a[:, vx1:] = 0.0
-
-        # True color-spill unmixing so dark text & colorful icons have ZERO gray fringe!
-        denom = np.maximum(0.24, icon_a)[..., None]
-        clean_bgr = np.clip((sl - bg_c * (1.0 - icon_a[..., None])) / denom, 0.0, 255.0)
-
-        # Identify dark monochrome glyphs (Light-Mode clock 14:00, 98%, Wi-Fi, tray icons)
-        fg_lum = 0.114 * clean_bgr[..., 0] + 0.587 * clean_bgr[..., 1] + 0.299 * clean_bgr[..., 2]
-        fg_chr = np.max(clean_bgr, axis=-1) - np.min(clean_bgr, axis=-1)
-        dark_ink = (
-            np.clip((86.0 - fg_lum) / 42.0, 0.0, 1.0)
-            * np.clip((24.0 - fg_chr) / 14.0, 0.0, 1.0)
-            * np.clip((icon_a - 0.10) / 0.35, 0.0, 1.0)
-        )
-
-        # 1px soft optical drop-shadow behind icons & digits
-        sh_a = np.zeros_like(icon_a)
-        sh_a[1:, 1:] = icon_a[:-1, :-1] * 0.42
-
-        self._icon_bgr = clean_bgr.astype(np.float32)
-        self._icon_a = icon_a.astype(np.float32)
-        self._icon_dark_ink = dark_ink.astype(np.float32)
-        self._icon_shadow_a = sh_a.astype(np.float32)
-        self.has_live_liquid_icons = True
-        return True
+    def _poll_capture(self, now: float):
+        if self._pending is None:
+            return
+        if not self._pending.done():
+            if now - self._pending_since > .25:
+                self._frame = self._painted = None
+                self.native_fallback = True
+                self._overlay.hide()
+            return
+        job, self._pending = self._pending, None
+        if self._pending_generation != self._generation:
+            return
+        try:
+            result = job.result()
+        except Exception:
+            self.native_fallback = True
+            self._frame = self._painted = None
+            self._overlay.hide()
+            raise
+        if result is None:
+            if self._failed_since is None:
+                self._failed_since = now
+            if now - self._failed_since >= .10:
+                self._frame = self._painted = None
+                self.native_fallback = True
+                self._overlay.hide()
+            return
+        self._failed_since = None
+        if self.native_fallback:
+            # Probe only the foreground while native is visible. Wait until the
+            # following tick to capture the desktop with Explorer transparent.
+            self.native_fallback = False
+            self._last_bg_time = 0.
+            return
+        icons, desktop = result
+        if icons is not None and desktop is not None:
+            self._frame = icons, desktop
 
     def _update_liquid_glass_live(
-        self,
-        *,
-        taskbar_hwnd: int,
-        tb_box: Box,
-        mon_box: Box,
-        cap_left: int,
-        cap_top: int,
-        cap_w: int,
-        cap_h: int,
-        edge: str,
-        radius: int,
-        floating_rounded: bool,
-        alpha_u8: int,
-        clip_local: tuple[int, int, int, int, int] | None,
-        is_animating: bool,
-        liquid_refraction: float,
-        liquid_frost: float,
-        cursor_pos: tuple[int, int] | None,
-        bridge_rect: tuple[int, int, int, int] | None,
-        now: float,
+        self, layout: GlassLayout, alpha_u8: int, clip_local, is_animating: bool,
+        cursor_pos: tuple[int, int] | None, now: float,
     ) -> None:
         self._underlay.hide()
         self._overlay.set_exclude_from_capture(True)
+        if layout != self._layout:
+            self.invalidate_capture()
+            self._layout = layout
+            self._settle_until = now + .35
+        was_native = self.native_fallback
+        self._poll_capture(now)
+        if was_native and not self.native_fallback:
+            return
 
-        vertical = edge in ("left", "right")
-        q_refr = round(float(liquid_refraction), 2)
-        q_frost = round(float(liquid_frost), 2)
-        lkey = (cap_w, cap_h, edge, radius, floating_rounded, q_refr)
-        geom_changed = False
-        if lkey != self._lens_key or self._lens is None:
-            self._lens = _LiquidLensPrebake(
-                cap_w=cap_w,
-                cap_h=cap_h,
-                edge=edge,
-                radius=radius,
-                floating_rounded=floating_rounded,
-                refraction=q_refr,
-            )
-            self._lens_key = lkey
-            self._pad_x = self._lens.pad_x
-            self._pad_y = self._lens.pad_y
-            self._geom_change_time = now
-            geom_changed = True
+        cap = layout.capsule
+        near = cursor_pos is not None and cap.contains(*cursor_pos, margin=180)
+        cursor = cursor_pos if near else None
+        if cursor != self._last_cursor:
+            # Include the final move and the native hover fade after leaving.
+            self._tracking_until = now + .14
+            self._last_cursor = cursor
+        tracking = now < self._tracking_until
+        settling = now < self._settle_until
+        pw_interval = .008 if tracking else (.036 if near or settling else .24)
+        bg_interval = .016 if (tracking or is_animating or settling) else .065
+        first = self._frame is None
+        pw_due = now - self._last_pw_time >= pw_interval
+        bg_due = now - self._last_bg_time >= bg_interval
+        if first and not self.native_fallback:
+            pw_due = bg_due = True
+        if self.native_fallback:
+            pw_due, bg_due = now - self._last_pw_time >= .08, False
 
-        lens = self._lens
-        tw, th = lens.tw, lens.th
-        screen_x = tb_box.left + cap_left
-        screen_y = tb_box.top + cap_top
-        dst_x = screen_x - lens.pad_x
-        dst_y = screen_y - lens.pad_y
+        # Never enqueue another frame behind a slow PrintWindow. At most one
+        # job per monitor, sampling the latest windows when it actually runs.
+        if not self._pending and (pw_due or bg_due):
+            if not self._worker:
+                self._source = _GlassSource()
+                self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="DockVeilCapture")
+            self._pending_generation = self._generation
+            self._pending_since = now
+            self._pending = self._worker.submit(self._source.read, layout, pw_due, bg_due)
+            if pw_due:
+                self._last_pw_time = now
+            if bg_due:
+                self._last_bg_time = now
 
-        # Check cursor proximity & movement for adaptive refresh rate
-        cur_near = False
-        cur_moved = False
-        cur_lx, cur_ly = -999.0, -999.0
-        cur_dist = 999.0
-        if cursor_pos is not None:
-            cx, cy = cursor_pos
-            dx_o = max(0, screen_x - cx, cx - (screen_x + cap_w))
-            dy_o = max(0, screen_y - cy, cy - (screen_y + cap_h))
-            cur_dist = math.hypot(dx_o, dy_o)
-            if cur_dist < 180.0:
-                cur_near = True
-                cur_lx = float(cx - dst_x)
-                cur_ly = float(cy - dst_y)
-                if self._last_cur_pos != cursor_pos:
-                    cur_moved = True
-            self._last_cur_pos = cursor_pos
-
-        in_settle = (now - self._geom_change_time) < 0.35
-        pw_interval = 0.036 if (cur_dist < 95.0 or in_settle) else 0.24
-        need_pw = (
-            geom_changed
-            or (not self.has_live_liquid_icons)
-            or ((now - self._last_pw_time) >= pw_interval)
-        )
-        refr_interval = 0.016 if (is_animating or cur_moved or in_settle) else 0.065
-        need_refr = (
-            geom_changed
-            or (not self._overlay.visible)
-            or need_pw
-            or ((now - self._last_refr_time) >= refr_interval)
-        )
-
-        if need_refr:
-            self._last_refr_time = now
-            sdc = int(user32.GetDC(None) or 0)
-            if sdc:
-                try:
-                    if need_pw:
-                        self._last_pw_time = now
-                        self._extract_taskbar_icons(
-                            taskbar_hwnd=taskbar_hwnd,
-                            tb_w=tb_box.width,
-                            tb_h=tb_box.height,
-                            cap_left=cap_left,
-                            cap_top=cap_top,
-                            cap_w=cap_w,
-                            cap_h=cap_h,
-                            vertical=vertical,
-                            sdc=sdc,
-                            bridge_rect=bridge_rect,
-                        )
-
-                    # Capture live desktop wallpaper & windows behind taskbar (clamped inside monitor!)
-                    margin = 24
-                    bx0 = max(mon_box.left, dst_x - margin)
-                    by0 = max(mon_box.top, dst_y - margin)
-                    bx1 = min(mon_box.right, dst_x + tw + margin)
-                    by1 = min(mon_box.bottom, dst_y + th + margin)
-                    bw = max(8, bx1 - bx0)
-                    bh = max(8, by1 - by0)
-
-                    if self._ensure_bg_buffer(bw, bh, sdc) and gdi32.BitBlt(
-                        self._bg_dc, 0, 0, bw, bh, sdc, bx0, by0, SRCCOPY
-                    ):
-                        bg_raw = np.ctypeslib.as_array(
-                            (ctypes.c_uint8 * (bw * bh * 4)).from_address(self._bg_bits)
-                        ).reshape((bh, bw, 4))[..., :3].astype(np.float32)
-
-                        # Optional optical crystal polish / frost (default 0.12 = ultra-clear water crystal!)
-                        if q_frost > 0.02:
-                            blur_rad = max(1, int(round(1.0 + q_frost * 11.0)))
-                            blurred = _fast_box_blur_rgb(bg_raw, blur_rad)
-                            mix_f = min(1.0, 0.22 + 0.78 * q_frost)
-                            bg_src = bg_raw * (1.0 - mix_f) + blurred * mix_f
-                        else:
-                            bg_src = bg_raw
-
-                        ox_base = dst_x - bx0
-                        oy_base = dst_y - by0
-
-                        # Apply Snell's-Law RGB chromatic refraction lookup!
-                        rx = np.clip(lens.grid_x + ox_base + lens.off_rx, 0, bw - 1)
-                        ry = np.clip(lens.grid_y + oy_base + lens.off_ry, 0, bh - 1)
-                        gx = np.clip(lens.grid_x + ox_base + lens.off_gx, 0, bw - 1)
-                        gy = np.clip(lens.grid_y + oy_base + lens.off_gy, 0, bh - 1)
-                        bx = np.clip(lens.grid_x + ox_base + lens.off_bx, 0, bw - 1)
-                        by = np.clip(lens.grid_y + oy_base + lens.off_by, 0, bh - 1)
-
-                        # Localized interactive cursor water-drop lens ripple (~0.04ms on 96x96 patch!)
-                        if cur_near and cur_dist < 75.0:
-                            r_box = 48
-                            px0 = max(0, int(cur_lx) - r_box)
-                            py0 = max(0, int(cur_ly) - r_box)
-                            px1 = min(tw, int(cur_lx) + r_box)
-                            py1 = min(th, int(cur_ly) + r_box)
-                            if px1 > px0 + 2 and py1 > py0 + 2:
-                                py_g, px_g = np.mgrid[py0:py1, px0:px1].astype(np.float32)
-                                ddx = px_g - cur_lx
-                                ddy = py_g - cur_ly
-                                dr2 = ddx * ddx + ddy * ddy
-                                rip = np.exp(-dr2 / (2.0 * (22.0 ** 2))) * (
-                                    0.32 * max(0.3, q_refr) * (1.0 - cur_dist / 75.0)
-                                )
-                                rip_x = np.round(-ddx * rip).astype(np.int32)
-                                rip_y = np.round(-ddy * rip).astype(np.int32)
-                                gx[py0:py1, px0:px1] = np.clip(gx[py0:py1, px0:px1] + rip_x, 0, bw - 1)
-                                gy[py0:py1, px0:px1] = np.clip(gy[py0:py1, px0:px1] + rip_y, 0, bh - 1)
-                                bx[py0:py1, px0:px1] = np.clip(
-                                    bx[py0:py1, px0:px1] + (rip_x * 5) // 4, 0, bw - 1
-                                )
-                                by[py0:py1, px0:px1] = np.clip(
-                                    by[py0:py1, px0:px1] + (rip_y * 5) // 4, 0, bh - 1
-                                )
-
-                        refr_bgr = np.empty((th, tw, 3), dtype=np.float32)
-                        refr_bgr[..., 0] = bg_src[by, bx, 0]
-                        refr_bgr[..., 1] = bg_src[gy, gx, 1]
-                        refr_bgr[..., 2] = bg_src[ry, rx, 2]
-
-                        # Optical crystal saturation vibrancy (+12%) & subtle wet glass depth
-                        luma = (
-                            0.114 * refr_bgr[..., 0]
-                            + 0.587 * refr_bgr[..., 1]
-                            + 0.299 * refr_bgr[..., 2]
-                        )
-                        refr_bgr = luma[..., None] + (refr_bgr - luma[..., None]) * 1.14
-                        # Add pure transparent wet specular rim & inner caustic (NO chalk fog!)
-                        refr_bgr += lens.spec_add_bgr
-
-                        # Live cursor-following liquid rim glint
-                        if cur_near:
-                            glint_s = ((1.0 - cur_dist / 180.0) ** 1.3) * 115.0
-                            span_len = th if vertical else tw
-                            cur_u = (cur_ly if vertical else cur_lx) / max(1.0, float(span_len))
-                            u_1d = np.linspace(0.0, 1.0, span_len, dtype=np.float32)
-                            w_1d = np.exp(-0.5 * (((u_1d - cur_u) / 0.12) ** 2)) * glint_s
-                            g_add = lens.rim_receptor * (w_1d[:, None] if vertical else w_1d[None, :])
-                            refr_bgr[..., 0] += g_add * 1.05
-                            refr_bgr[..., 1] += g_add * 1.02
-                            refr_bgr[..., 2] += g_add * 0.98
-
-                        np.clip(refr_bgr, 0.0, 255.0, out=refr_bgr)
-
-                        # Composite unmixed razor-sharp taskbar icons with adaptive dark/light contrast!
-                        if (
-                            self.has_live_liquid_icons
-                            and self._icon_bgr is not None
-                            and self._icon_a is not None
-                            and self._icon_dark_ink is not None
-                            and self._icon_shadow_a is not None
-                        ):
-                            px, py = lens.pad_x, lens.pad_y
-                            sub_glass = refr_bgr[py : py + cap_h, px : px + cap_w]
-
-                            # Include bright non-ink badge fills (e.g. white -6° Weather pill) in local backdrop
-                            # luminance so -6° stays dark ink on its white badge while 14:00/98% lift to pearl-white
-                            # over dark wallpaper!
-                            non_ink_a = self._icon_a * (1.0 - self._icon_dark_ink)
-                            fg_luma = (
-                                0.114 * self._icon_bgr[..., 0]
-                                + 0.587 * self._icon_bgr[..., 1]
-                                + 0.299 * self._icon_bgr[..., 2]
-                            )
-                            backdrop_luma = (
-                                luma[py : py + cap_h, px : px + cap_w] * (1.0 - non_ink_a)
-                                + fg_luma * non_ink_a
-                            )
-                            bg_luma_sm = _fast_box_blur_2d(backdrop_luma, 4)
-                            lift = (
-                                np.clip((122.0 - bg_luma_sm) / 44.0, 0.0, 1.0)
-                                * self._icon_dark_ink
-                            )[..., None]
-                            fg_adapted = self._icon_bgr * (1.0 - lift) + 250.0 * lift
-
-                            # 1px optical drop shadow on glass + crisp alpha-over foreground icons
-                            sub_glass *= 1.0 - self._icon_shadow_a[..., None]
-                            ia = self._icon_a[..., None]
-                            sub_glass[:] = sub_glass * (1.0 - ia) + fg_adapted * ia
-
-                        # Assemble final premultiplied BGRA (interior glass + exterior soft drop-shadow)
-                        cov = lens.glass_cov[..., None]
-                        out_bgra = np.empty((th, tw, 4), dtype=np.uint8)
-                        out_bgra[..., :3] = np.clip(
-                            refr_bgr * cov + lens.ext_premul_bgra[..., :3], 0.0, 255.0
-                        ).astype(np.uint8)
-                        out_bgra[..., 3] = np.clip(
-                            lens.glass_cov * 255.0 + lens.ext_premul_bgra[..., 3], 0.0, 255.0
-                        ).astype(np.uint8)
-                        self._overlay.upload_dib(tw, th, out_bgra.tobytes(), sdc)
-                finally:
-                    user32.ReleaseDC(None, sdc)
+        if self._frame is None:
+            return
+        icons, desktop = self._frame
+        lens = desktop.lens
+        self._pad_x, self._pad_y = lens.pad_x, lens.pad_y
+        # Present a new cursor position immediately, independent of capture
+        # cadence. Alpha/clip-only frames reuse the full-resolution DIB.
+        stamp = id(icons), id(desktop), cursor
+        if self._painted != stamp:
+            pixels = desktop.render(icons, cursor)
+            if not self._overlay.upload_dib(lens.tw, lens.th, pixels):
+                self._overlay.hide()
+                self.native_fallback = True
+                return
+            self._painted = stamp
+        dst_x, dst_y = cap.left - lens.pad_x, cap.top - lens.pad_y
+        cap_w, cap_h = cap.width, cap.height
 
         padded_clip: tuple[int, int, int, int, int] | None = None
         if clip_local is not None:
@@ -1333,6 +1149,9 @@ class TaskbarGlassVeil:
             is_animating,
             force_z,
         )
+        if not self._overlay.visible:
+            self._frame = self._painted = None
+            self.native_fallback = True
 
     def _rebuild_cache(
         self,
@@ -1402,46 +1221,35 @@ class TaskbarGlassVeil:
         liquid_frost: float = 0.12,
         cursor_pos: tuple[int, int] | None = None,
         bridge_rect: tuple[int, int, int, int] | None = None,
+        bridge_hwnd: int = 0,
     ) -> None:
         need_veil = (mode != "native") or rim_glow
         alpha_u8 = max(0, min(255, int(round(alpha_scale * 255.0))))
+        if mode != "liquid_glass" and self._worker:
+            self._stop_capture()
         if not need_veil or alpha_u8 <= 3 or cap_w < 12 or cap_h < 12:
             self.hide()
-            if mode != "liquid_glass" and self.has_live_liquid_icons:
-                self._free_capture_buffers()
             return
 
         if mode == "liquid_glass":
             self._cache_key = None
+            if not bridge_hwnd or bridge_rect is None:
+                self.hide()
+                self.native_fallback = True
+                return
+            layout = GlassLayout(
+                taskbar_hwnd, bridge_hwnd, tb_box, mon_box,
+                Box(screen_x, screen_y, screen_x + cap_w, screen_y + cap_h),
+                bridge_rect, edge, radius, floating_rounded,
+                round(float(liquid_refraction), 2), round(float(liquid_frost), 2),
+            )
             self._update_liquid_glass_live(
-                taskbar_hwnd=taskbar_hwnd,
-                tb_box=tb_box,
-                mon_box=mon_box,
-                cap_left=cap_left,
-                cap_top=cap_top,
-                cap_w=cap_w,
-                cap_h=cap_h,
-                edge=edge,
-                radius=radius,
-                floating_rounded=floating_rounded,
-                alpha_u8=alpha_u8,
-                clip_local=clip_local,
-                is_animating=is_animating,
-                liquid_refraction=liquid_refraction,
-                liquid_frost=liquid_frost,
-                cursor_pos=cursor_pos,
-                bridge_rect=bridge_rect,
-                now=time.perf_counter(),
+                layout, alpha_u8, clip_local, is_animating, cursor_pos, time.perf_counter()
             )
             return
 
-        # Non-liquid modes: ensure capture-exclusion & capture buffers are released
         if self._overlay.exclude_capture:
             self._overlay.set_exclude_from_capture(False)
-        if self.has_live_liquid_icons or self._pw_dc or self._bg_dc:
-            self._free_capture_buffers()
-            self._lens = None
-            self._lens_key = None
 
         q_rgba = (round(rgba[0], 2), round(rgba[1], 2), round(rgba[2], 2), round(rgba[3], 2))
         ckey = (
