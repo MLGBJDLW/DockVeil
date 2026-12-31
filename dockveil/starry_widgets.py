@@ -879,6 +879,7 @@ def starry_pills(
     current: str,
     width: float,
     height: float = 28.0,
+    tooltips: dict[str, str] | None = None,
 ) -> tuple[bool, str]:
     pos = imgui.get_cursor_screen_pos()
     dl = imgui.get_window_draw_list()
@@ -900,6 +901,8 @@ def starry_pills(
         hov = imgui.is_item_hovered()
         if hov:
             imgui.set_mouse_cursor(imgui.MouseCursor_.hand)
+            if tooltips and key in tooltips:
+                imgui.set_tooltip(tooltips[key])
 
         p0 = imgui.ImVec2(x0, y0 - (1.0 if hov and not active else 0.0))
         p1 = imgui.ImVec2(x1, y1 - (1.0 if hov and not active else 0.0))
@@ -1123,6 +1126,10 @@ def draw_starry_spatial_stage(
     width: float,
     t_now: float,
     on_screen_click=None,
+    reveal_mode: str = "overlay",
+    taskbar_thickness_pct: float = 1.0,
+    taskbar_length_pct: float = 1.0,
+    length_inset_px: int = 24,
 ) -> str | None:
     """
     240Hz Zero-Lag Celestial Spatial Monitor Stage featuring:
@@ -1176,18 +1183,24 @@ def draw_starry_spatial_stage(
 
     edge = tb.edge if tb else "right"
     prog = tb.progress if tb else 1.0
-    bar_t = 12.5
+    bar_t = 12.5 * max(0.58, min(1.0, taskbar_thickness_pct))
 
     wx0, wy0, wx1, wy1 = mx0 + 7, my0 + 7, mx1 - 7, my1 - 7
-    if not (snap.enabled and expand_work_area):
+    reserve_frac = (
+        1.0
+        if not (snap.enabled and expand_work_area)
+        else (prog if reveal_mode == "dodge" else 0.0)
+    )
+    if reserve_frac > 0.01:
+        inset = bar_t * reserve_frac
         if edge == "left":
-            wx0 += bar_t
+            wx0 += inset
         elif edge == "right":
-            wx1 -= bar_t
+            wx1 -= inset
         elif edge == "top":
-            wy0 += bar_t
+            wy0 += inset
         else:
-            wy1 -= bar_t
+            wy1 -= inset
     dl.add_rect_filled(imgui.ImVec2(wx0, wy0), imgui.ImVec2(wx1, wy1), u32(*TEAL_GLOW, 0.07), 5.0)
     dl.add_rect(imgui.ImVec2(wx0, wy0), imgui.ImVec2(wx1, wy1), u32(*TEAL_GLOW, 0.26), rounding=5.0, thickness=1.0)
 
@@ -1220,11 +1233,20 @@ def draw_starry_spatial_stage(
     else:
         dl.add_rect_filled(imgui.ImVec2(mx0, my1 - tz), imgui.ImVec2(mx1, my1), tz_c, 2.0)
 
-    # Taskbar Capsule OR Progressive Growing Golden Edge Bar!
+    # Taskbar Capsule OR Living Sunlit Willow-Catkin Edge Light!
     if prog > 0.03:
         vis_d = max(2.5, bar_t * prog)
-        ins = 15.0 if floating_rounded else 2.5
-        r_b = 5.5 if floating_rounded else 2.0
+        vertical_b = edge in ("left", "right")
+        full_px = mon_h if vertical_b else mon_w
+        span_ui = mh if vertical_b else mw
+        len_ratio = max(0.40, min(1.0, taskbar_length_pct))
+        cap_ratio = (
+            max(0.30, len_ratio - (2.0 * max(0, length_inset_px)) / max(400.0, float(full_px)))
+            if floating_rounded
+            else len_ratio
+        )
+        ins = max(2.5 if floating_rounded else 1.5, (span_ui * (1.0 - cap_ratio)) * 0.5)
+        r_b = 5.0 if floating_rounded else 1.8
         if edge == "right":
             b0, b1 = imgui.ImVec2(mx1 - vis_d - 1.5, my0 + ins), imgui.ImVec2(mx1 - 1.5, my1 - ins)
         elif edge == "left":
@@ -1237,50 +1259,62 @@ def draw_starry_spatial_stage(
         if floating_rounded:
             dl.add_rect(b0, b1, u32(*GOLD_BRIGHT, 0.95 * prog), rounding=r_b, thickness=1.2)
     elif edge_glow_enabled and snap.enabled:
-        # Progressive Edge Glow: dim, short & thin when far -> bright, long & thick when near!
+        # Soft Tyndall Edge Mist + Drifting Miniature Willow-Catkin Wisps!
         vertical_e = edge in ("left", "right")
         span_len = mh if vertical_e else mw
         cur_frac = (ny if vertical_e else nx) if glow_follow_cursor else 0.5
         target_c = 0.5 + (cur_frac - 0.5) * min(1.0, e_prox * 1.35)
         fx.stage_glow_center_smooth += (target_c - fx.stage_glow_center_smooth) * k_p
 
-        bar_len = span_len * (0.16 + 0.48 * (e_prox ** 1.25))
-        bar_th = 1.4 + 3.2 * e_prox
-        bar_a = (0.34 + 0.08 * math.sin(t_now * 2.5)) * (1.0 - e_prox) + 0.98 * e_prox
-
-        half_l = bar_len * 0.5
+        mist_len = span_len * (0.24 + 0.50 * (e_prox ** 1.1))
+        bar_a = (0.30 + 0.08 * math.sin(t_now * 2.1)) * (1.0 - e_prox) + 0.95 * e_prox
         c_px = fx.stage_glow_center_smooth * span_len
-        s0 = max(4.0, min(span_len - bar_len - 4.0, c_px - half_l))
-        s1 = s0 + bar_len
+        s0 = max(4.0, min(span_len - mist_len - 4.0, c_px - mist_len * 0.5))
+        s1 = s0 + mist_len
 
         if edge == "right":
-            gx = mx1 - 1.8
+            gx, sgn = mx1 - 1.6, -1.0
             p_a, p_b = imgui.ImVec2(gx, my0 + s0), imgui.ImVec2(gx, my0 + s1)
-            anchor_pt = imgui.ImVec2(gx, my0 + (s0 + s1) * 0.5)
         elif edge == "left":
-            gx = mx0 + 1.8
+            gx, sgn = mx0 + 1.6, 1.0
             p_a, p_b = imgui.ImVec2(gx, my0 + s0), imgui.ImVec2(gx, my0 + s1)
-            anchor_pt = imgui.ImVec2(gx, my0 + (s0 + s1) * 0.5)
         elif edge == "top":
-            gy = my0 + 1.8
+            gy, sgn = my0 + 1.6, 1.0
             p_a, p_b = imgui.ImVec2(mx0 + s0, gy), imgui.ImVec2(mx0 + s1, gy)
-            anchor_pt = imgui.ImVec2(mx0 + (s0 + s1) * 0.5, gy)
         else:
-            gy = my1 - 1.8
+            gy, sgn = my1 - 1.6, -1.0
             p_a, p_b = imgui.ImVec2(mx0 + s0, gy), imgui.ImVec2(mx0 + s1, gy)
-            anchor_pt = imgui.ImVec2(mx0 + (s0 + s1) * 0.5, gy)
 
-        dl.add_line(p_a, p_b, u32(*GOLD_WARM, 0.36 * bar_a), bar_th + 3.4 * e_prox + 1.5)
-        dl.add_line(p_a, p_b, u32(*GOLD_BRIGHT, bar_a), bar_th)
-        if e_prox > 0.15:
-            dl.add_circle_filled(anchor_pt, 2.0 + 2.2 * e_prox, u32(1.0, 0.98, 0.86, 0.88 * e_prox), 10)
-            # Magnetic energy tether from meteor cursor head to progressive golden edge!
-            dl.add_line(
-                imgui.ImVec2(dot_x, dot_y),
-                anchor_pt,
-                u32(*GOLD_BRIGHT, 0.35 * (e_prox ** 1.5)),
-                1.1 + 0.8 * e_prox,
-            )
+        # Feathered Tyndall rim haze + 1px gossamer silk thread
+        dl.add_line(p_a, p_b, u32(*GOLD_WARM, 0.16 * bar_a), 5.5 + 5.5 * e_prox)
+        dl.add_line(p_a, p_b, u32(1.0, 0.98, 0.88, 0.52 * bar_a), 1.15)
+
+        # 10 drifting backlit willow-catkin wisps floating inward from the screen bezel!
+        n_wisps = 4 + int(round(6 * e_prox))
+        for wi in range(n_wisps):
+            ph = wi * 1.93
+            drift_u = ((wi / 10.0) - t_now * (0.045 + 0.015 * (wi % 3)) + 0.03 * math.sin(t_now * 1.7 + ph)) % 1.0
+            pos_s = s0 + drift_u * mist_len
+            loft = (1.8 + (2.5 + 9.5 * e_prox) * (0.5 + 0.5 * math.sin(t_now * 1.3 + ph * 1.4))) * sgn
+            fade_w = math.sin(drift_u * math.pi) * bar_a
+            if fade_w <= 0.04:
+                continue
+            wx_p = (gx + loft) if vertical_e else (mx0 + pos_s)
+            wy_p = (my0 + pos_s) if vertical_e else (gy + loft)
+            wpt = imgui.ImVec2(wx_p, wy_p)
+            r_w = 1.3 + 0.8 * (wi % 2) + 0.7 * e_prox
+            dl.add_circle_filled(wpt, r_w * 2.2, u32(*GOLD_WARM, 0.22 * fade_w), 8)
+            dl.add_circle_filled(wpt, r_w * 0.85, u32(1.0, 0.99, 0.90, 0.88 * fade_w), 8)
+            # Delicate gossamer fiber plumes on hero catkins
+            if wi % 2 == 0:
+                ang_w = t_now * 0.9 + ph
+                fx_d, fy_d = math.cos(ang_w) * (r_w * 2.1), math.sin(ang_w) * (r_w * 2.1)
+                dl.add_line(
+                    imgui.ImVec2(wx_p - fx_d, wy_p - fy_d),
+                    imgui.ImVec2(wx_p + fx_d, wy_p + fy_d),
+                    u32(1.0, 0.98, 0.88, 0.45 * fade_w),
+                    0.9,
+                )
 
     # Record 240Hz Meteor Trail & Shedding Micro-Sparks inside Mini Monitor!
     lnx, lny = fx.last_stage_norm
@@ -1421,10 +1455,12 @@ def draw_starry_spatial_stage(
     return clicked_edge
 
 
-def draw_starry_easing_curve(easing_kind: str, duration_ms: int, width: float, t_now: float) -> None:
+def draw_starry_easing_curve(
+    easing_kind: str, duration_ms: int, width: float, t_now: float, height: float = 52.0
+) -> None:
     pos = imgui.get_cursor_screen_pos()
     dl = imgui.get_window_draw_list()
-    h = 52.0
+    h = height
     p1 = imgui.ImVec2(pos.x + width, pos.y + h)
     dl.add_rect_filled(pos, p1, u32(0.03, 0.10, 0.18, 0.55), 10.0)
     dl.add_rect(pos, p1, u32(*TEAL_GLOW, 0.25), rounding=10.0, thickness=1.0)

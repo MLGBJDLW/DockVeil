@@ -63,6 +63,7 @@ from .tray import (
     ID_LOC_TOP,
     ID_MAT_ACRYLIC,
     ID_MAT_CLEAR,
+    ID_MAT_LIQUID,
     ID_MAT_NATIVE,
     ID_MAT_SOLID,
     ID_MAT_STARRY,
@@ -70,12 +71,15 @@ from .tray import (
     ID_MODE_DODGE,
     ID_MODE_MANUAL,
     ID_PRESET_FLOAT,
+    ID_PRESET_LIQUID,
     ID_PRESET_SMART,
     ID_PRESET_SNAPPY,
     ID_PRESET_ZEN,
     ID_PULSE_REVEAL,
     ID_QUIT,
     ID_RESTART_EXPLORER,
+    ID_REVEAL_DODGE,
+    ID_REVEAL_OVERLAY,
     ID_TOGGLE_AUTOSTART,
     ID_TOGGLE_ENABLE,
     ID_TOGGLE_GLOW,
@@ -121,7 +125,7 @@ HOTKEY_CHOICES: list[tuple[int, str]] = [
     (0x79, "F10"),
 ]
 
-PRESET_ORDER = ["zen", "smart", "snappy", "float_glass"]
+PRESET_ORDER = ["zen", "liquid", "smart", "snappy", "float_glass"]
 
 _GLFW_KEY_MAP = {
     glfw.KEY_TAB: imgui.Key.tab,
@@ -238,7 +242,7 @@ class DockVeilApp:
             elif (
                 not self._window_focused
                 and self._app_hwnd
-                and int(user32.GetForegroundWindow()) != self._app_hwnd
+                and int(user32.GetForegroundWindow() or 0) != self._app_hwnd
             ):
                 self._pending_show = True
                 self._pending_hide = False
@@ -296,6 +300,7 @@ class DockVeilApp:
             "pinned": snap.manual_pinned,
             "hotkey_label": self._hotkey_label(),
             "hide_mode": self.config.hide_mode,
+            "reveal_mode": self.config.reveal_mode,
             "material_mode": self.config.material_mode,
             "edge": edge,
             "edge_glow": self.config.edge_glow_enabled,
@@ -322,9 +327,25 @@ class DockVeilApp:
                 ID_MODE_MANUAL: "manual",
             }[cmd]
             self._mark_dirty()
-        elif cmd in (ID_PRESET_ZEN, ID_PRESET_SMART, ID_PRESET_SNAPPY, ID_PRESET_FLOAT):
+        elif cmd in (ID_REVEAL_OVERLAY, ID_REVEAL_DODGE):
+            cfg.reveal_mode = "dodge" if cmd == ID_REVEAL_DODGE else "overlay"
+            self._mark_dirty()
+            self.show_toast(
+                "已切换为：自动避让出现（隐藏后恢复原大小）"
+                if cfg.reveal_mode == "dodge"
+                else "已切换为：直接覆盖出现（悬浮不挤压窗口）",
+                "ok",
+            )
+        elif cmd in (
+            ID_PRESET_ZEN,
+            ID_PRESET_LIQUID,
+            ID_PRESET_SMART,
+            ID_PRESET_SNAPPY,
+            ID_PRESET_FLOAT,
+        ):
             pk = {
                 ID_PRESET_ZEN: "zen",
+                ID_PRESET_LIQUID: "liquid",
                 ID_PRESET_SMART: "smart",
                 ID_PRESET_SNAPPY: "snappy",
                 ID_PRESET_FLOAT: "float_glass",
@@ -332,10 +353,18 @@ class DockVeilApp:
             apply_preset(cfg, pk)
             self._mark_dirty()
             self.show_toast(f"已应用预设：{PRESETS[pk]['name']}", "ok")
-        elif cmd in (ID_MAT_NATIVE, ID_MAT_CLEAR, ID_MAT_ACRYLIC, ID_MAT_STARRY, ID_MAT_SOLID):
+        elif cmd in (
+            ID_MAT_NATIVE,
+            ID_MAT_CLEAR,
+            ID_MAT_LIQUID,
+            ID_MAT_ACRYLIC,
+            ID_MAT_STARRY,
+            ID_MAT_SOLID,
+        ):
             cfg.material_mode = {
                 ID_MAT_NATIVE: "native",
                 ID_MAT_CLEAR: "clear",
+                ID_MAT_LIQUID: "liquid_glass",
                 ID_MAT_ACRYLIC: "acrylic",
                 ID_MAT_STARRY: "starry",
                 ID_MAT_SOLID: "solid",
@@ -970,7 +999,7 @@ class DockVeilApp:
             (
                 "nav_overview",
                 "星夜总览 · 核心功能开关矩阵",
-                "集中掌控全边缘自动隐藏、释放桌面工作区、开机自动启动、悬浮油画胶囊重排、星夜琉璃材质、应用图标联动及画境动态特效。",
+                "集中掌控全边缘自动隐藏、释放桌面工作区、唤出覆盖/避让方式、开机自动启动、悬浮油画胶囊重排、星夜琉璃材质、应用图标联动及画境动态特效。",
             ),
             (
                 "nav_spatial",
@@ -979,13 +1008,13 @@ class DockVeilApp:
             ),
             (
                 "nav_motion",
-                "动效延时 · 边缘热区感应与缓动曲线",
-                "精细调节屏幕边缘触发厚度、悬停唤出/离开收起延迟、幕帘与羽化淡入动画时长、弹性缓动曲线及全局锁定热键。",
+                "动效延时 · 唤出覆盖/避让与缓动曲线",
+                "自由选择任务栏直接覆盖出现或自动避让出现（隐藏后恢复窗口原大小），精细调节边缘触发厚度、唤出/收起延迟、动画时长、弹性缓动曲线及全局热键。",
             ),
             (
                 "nav_material",
-                "材质微光 · 油画风悬浮胶囊与渐进呼吸金边",
-                "定制梵高星夜油画风圆角胶囊收缩重排（自动内收开始、应用、托盘与时间）、五种琉璃材质、图标变色联动与远暗近亮磁吸呼吸金边。",
+                "材质微光 · 任务栏高度/长宽定制与晨晖柳絮光效",
+                "独立控制任务栏高度/厚度与长度比例、轻盈圆角悬浮胶囊（绝不强制捆绑材质）、五种琉璃质感以及随微风与鼠标气流飘浮的丁达尔柳絮边缘光效。",
             ),
             (
                 "nav_native",
@@ -1240,9 +1269,163 @@ class DockVeilApp:
             self._mark_dirty()
             self._fx.spawn_toggle_burst((x + 12.0) / CANVAS_W, (y + 12.0) / CANVAS_H)
 
+        # Persistent Per-Page Reset Button (left-click resets active page, right-click resets all pages)
+        page_names = ("星夜总览", "空间停靠", "动效延时", "材质微光", "Win11 原生", "画境偏好")
+        cur_p_idx = max(0, min(len(page_names) - 1, int(self._active_tab)))
+        cur_p_name = page_names[cur_p_idx]
+        imgui.set_cursor_screen_pos(imgui.ImVec2(x + 34.0, y + 1.0))
+        hit_rst = starry_button(
+            "bot_rst_page",
+            "恢复本页默认",
+            122.0,
+            22.0,
+            icon_kind="rotate",
+        )
+        hov_rst = imgui.is_item_hovered()
+        r_rst = hov_rst and imgui.is_mouse_clicked(1)
+        if hov_rst:
+            imgui.set_tooltip(
+                f"将当前「{cur_p_name}」页的参数恢复为出厂默认值\n· 右键点击：将全部页面的所有参数一键恢复默认"
+            )
+        if r_rst:
+            self._reset_all_defaults()
+            self._fx.spawn_toggle_burst((x + 95.0) / CANVAS_W, (y + 12.0) / CANVAS_H, count=14)
+        elif hit_rst:
+            self._reset_page_defaults(cur_p_idx)
+            self._fx.spawn_toggle_burst((x + 95.0) / CANVAS_W, (y + 12.0) / CANVAS_H, count=10)
+
         if self.config.fx_frame_graph:
-            gw = min(175.0, w - 54.0)
-            draw_starry_frame_graph(dl, x + w - gw, y + 3.0, gw, 18.0, snap.activity_history)
+            gw = min(175.0, w - 166.0)
+            if gw >= 72.0:
+                draw_starry_frame_graph(dl, x + w - gw, y + 3.0, gw, 18.0, snap.activity_history)
+
+    def _reset_page_defaults(self, page_idx: int, include_registry: bool = True) -> None:
+        defaults = DockVeilConfig()
+        page_fields: dict[int, tuple[str, ...]] = {
+            0: (
+                "enabled",
+                "expand_work_area",
+                "reveal_mode",
+                "hide_mode",
+                "fullscreen_guard",
+                "protect_shell_popups",
+                "edge_glow_enabled",
+                "floating_rounded",
+                "material_mode",
+                "sync_icons_style",
+                "gui_always_on_top",
+                "adaptive_eco_fps",
+                "fx_paint_flow",
+                "fx_parallax",
+                "fx_shooting_stars",
+                "fx_cursor_trail",
+            ),
+            1: (
+                "expand_work_area",
+                "reveal_mode",
+                "trigger_zone_px",
+                "taskbar_thickness_pct",
+                "taskbar_length_pct",
+                "floating_rounded",
+                "corner_radius",
+                "length_inset_px",
+                "edge_gap_px",
+                "material_mode",
+                "capsule_rim_glow",
+                "edge_glow_enabled",
+            ),
+            2: (
+                "hide_mode",
+                "reveal_mode",
+                "anim_style",
+                "anim_easing",
+                "anim_duration_ms",
+                "trigger_zone_px",
+                "show_delay_ms",
+                "hide_delay_ms",
+                "hover_grace_px",
+                "hotkey_enabled",
+                "hotkey_ctrl",
+                "hotkey_alt",
+                "hotkey_shift",
+                "hotkey_vk",
+            ),
+            3: (
+                "material_mode",
+                "material_color",
+                "liquid_refraction",
+                "liquid_frost",
+                "taskbar_opacity",
+                "sync_icons_style",
+                "capsule_rim_glow",
+                "icon_idle_dim",
+                "icon_idle_opacity",
+                "taskbar_thickness_pct",
+                "taskbar_length_pct",
+                "floating_rounded",
+                "corner_radius",
+                "length_inset_px",
+                "edge_gap_px",
+                "edge_glow_enabled",
+                "edge_glow_thickness",
+                "edge_glow_length_pct",
+                "edge_glow_idle_alpha",
+                "edge_glow_hover_alpha",
+                "edge_glow_color",
+                "edge_glow_follow_theme",
+            ),
+            4: (
+                "taskbar_thickness_pct",
+                "taskbar_length_pct",
+            ),
+            5: (
+                "painting_palette",
+                "fx_starlight",
+                "fx_paint_flow",
+                "fx_parallax",
+                "fx_shooting_stars",
+                "fx_stardust",
+                "fx_constellations",
+                "fx_frame_graph",
+                "fx_cursor_trail",
+                "fx_click_ripple",
+                "adaptive_eco_fps",
+                "close_to_tray",
+                "start_minimized",
+                "edge_glow_follow_cursor",
+            ),
+        }
+        for fname in page_fields.get(page_idx, ()):
+            val = getattr(defaults, fname)
+            setattr(self.config, fname, list(val) if isinstance(val, list) else val)
+
+        if page_idx == 4 and include_registry:
+            set_taskbar_alignment(1)
+            set_taskbar_size(0)
+            set_taskbar_combine(0)
+            set_search_mode(1)
+            for adv_k in ("ShowTaskViewButton", "TaskbarBadges", "TaskbarDa", "TaskbarSd"):
+                set_advanced_bool(adv_k, True)
+            self._native = read_native_settings()
+            self.engine.force_rescan()
+        elif page_idx == 5:
+            self.engine.set_theme_accent_rgb(_palette_accent_rgb(self.config.painting_palette))
+            if include_registry and self._native.autostart:
+                set_autostart(True, silent_minimized=self.config.start_minimized)
+
+        self._mark_dirty()
+        page_names = ("星夜总览", "空间停靠", "动效延时", "材质微光", "Win11 原生", "画境偏好")
+        pname = page_names[page_idx] if 0 <= page_idx < len(page_names) else "当前页面"
+        self.show_toast(f"已将「{pname}」参数恢复为默认值", "ok")
+
+    def _reset_all_defaults(self) -> None:
+        defaults = DockVeilConfig()
+        for fname in defaults.__dataclass_fields__:
+            val = getattr(defaults, fname)
+            setattr(self.config, fname, list(val) if isinstance(val, list) else val)
+        self.engine.set_theme_accent_rgb(_palette_accent_rgb(self.config.painting_palette))
+        self._mark_dirty()
+        self.show_toast("已将全部页面配置恢复为出厂默认值", "ok")
 
     # --- PAGE 0: Signature Starry Night 2-Column Golden Toggle Matrix ---
     def _page_starlight_matrix(self, snap: EngineSnapshot, w: float) -> None:
@@ -1253,29 +1436,42 @@ class DockVeilApp:
         left_rows: list[tuple[str, str, bool, str]] = [
             ("m_en", "全边缘自动隐藏", self.config.enabled, "开启/暂停左、上、右、下全边缘任务栏自动隐藏"),
             ("m_wa", "释放桌面工作区", self.config.expand_work_area, "隐藏时让最大化窗口铺满全屏不留白边"),
+            (
+                "m_rd",
+                "唤出时窗口避让",
+                self.config.reveal_mode == "dodge",
+                "开启：任务栏出现时最大化/贴边窗口自动让开位置，继续隐藏后自动恢复全屏原大小；关闭：任务栏直接悬浮覆盖出现，不改变窗口大小",
+            ),
             ("m_sd", "智能避让模式", self.config.hide_mode == "smart_dodge", "桌面空闲时常驻，窗口最大化或遮挡边缘时自动隐藏"),
             ("m_as", "开机自动启动", self._native.autostart, "登录 Windows 时以 DockVeil 原生进程与星夜图标自动启动"),
             ("m_fs", "全屏防误触", self.config.fullscreen_guard, "全屏游戏或视频时阻止鼠标贴边误弹出"),
             ("m_pop", "开始菜单保护", self.config.protect_shell_popups, "打开开始菜单/搜索/托盘弹窗时不自动收起"),
-            ("m_gl", "渐进呼吸金边", self.config.edge_glow_enabled, "远离时暗小纤细、靠近时渐亮渐长加粗并磁吸追随鼠标"),
+            ("m_gl", "晨晖柳絮浮光", self.config.edge_glow_enabled, "鼠标远离时静谧微光，靠近边缘时浮现丁达尔柔晖与随风摇曳的发光柳絮绒团"),
         ]
         right_rows: list[tuple[str, str, bool, str]] = [
-            ("r_fl", "悬浮胶囊重排", self.config.floating_rounded, "将任务栏收缩为圆角胶囊并自动把开始、应用、托盘与时间向内重排"),
+            ("r_fl", "悬浮圆角胶囊", self.config.floating_rounded, "将任务栏轻度内收为圆角悬浮胶囊（独立生效，不强制改变材质）"),
+            (
+                "r_lg",
+                "液态玻璃材质",
+                self.config.material_mode == "liquid_glass",
+                "开启 3D 水滴弯月面透镜折射、微棱镜色散与鼠标追随流光的液态玻璃质感（可单独使用，也可搭配悬浮圆角胶囊）",
+            ),
             (
                 "r_ac",
                 "星夜琉璃材质",
                 self.config.material_mode in ("starry", "acrylic"),
-                "一键开启任务栏星夜流光/深海亚克力琉璃罩层（在“材质”页可深度细调）",
+                "一键开启任务栏星夜流光/深海亚克力琉璃罩层（与液态玻璃、胶囊模式独立）",
             ),
-            ("r_ic", "图标跟随材质", self.config.sync_icons_style, "开启后应用图标与时间随任务栏材质一同渲染色调；关闭则保持图标原色"),
+            ("r_ic", "图标跟随材质", self.config.sync_icons_style, "开启后应用图标与时间随任务栏材质一同渲染光泽；关闭则保持中央图标清透"),
             ("r_tp", "浮窗置顶显示", self.config.gui_always_on_top, "让星夜控制浮窗保持在所有窗口最前"),
-            ("r_pf", "油画笔触流动", self.config.fx_paint_flow, "实时 GLSL 油画笔触微光流动与鼠标漩涡交互"),
-            ("r_px", "立体视差景深", self.config.fx_parallax, "星月、新月栏与星海随光标产生多层立体视差"),
+            ("r_ec", "失焦智能省电", self.config.adaptive_eco_fps, "控制浮窗失焦闲置时自动降频至 60Hz，收起至托盘时 0% GPU 休眠"),
+            ("r_pf", "油画流动与视差", self.config.fx_paint_flow and self.config.fx_parallax, "实时 GLSL 油画笔触微光流动、鼠标漩涡与多层立体视差景深"),
             ("r_mt", "流星与星轨", self.config.fx_shooting_stars and self.config.fx_cursor_trail, "夜空划过暖金流星 + 240Hz 丝滑鼠标星轨彗尾"),
         ]
 
+        row_pitch = 33.8
         for i, (uid, lbl, val, tip) in enumerate(left_rows):
-            imgui.set_cursor_screen_pos(imgui.ImVec2(start_pos.x, start_pos.y + i * 37.2))
+            imgui.set_cursor_screen_pos(imgui.ImVec2(start_pos.x, start_pos.y + i * row_pitch))
             ch, nv = starry_toggle(uid, lbl, val, self._fx, CANVAS_W, CANVAS_H, cw, tip)
             if ch:
                 if uid == "m_en":
@@ -1283,6 +1479,14 @@ class DockVeilApp:
                     self.engine.log("自动隐藏引擎已开启" if nv else "自动隐藏引擎已暂停")
                 elif uid == "m_wa":
                     self.config.expand_work_area = nv
+                elif uid == "m_rd":
+                    self.config.reveal_mode = "dodge" if nv else "overlay"
+                    self.show_toast(
+                        "唤出方式：自动避让出现（隐藏后自动恢复原大小）"
+                        if nv
+                        else "唤出方式：直接覆盖出现（悬浮不挤压窗口）",
+                        "ok",
+                    )
                 elif uid == "m_sd":
                     self.config.hide_mode = "smart_dodge" if nv else "always"
                 elif uid == "m_as":
@@ -1298,31 +1502,39 @@ class DockVeilApp:
                 self._mark_dirty()
 
         for i, (uid, lbl, val, tip) in enumerate(right_rows):
-            imgui.set_cursor_screen_pos(imgui.ImVec2(start_pos.x + cw + col_gap, start_pos.y + i * 37.2))
+            imgui.set_cursor_screen_pos(imgui.ImVec2(start_pos.x + cw + col_gap, start_pos.y + i * row_pitch))
             ch, nv = starry_toggle(uid, lbl, val, self._fx, CANVAS_W, CANVAS_H, cw, tip)
             if ch:
                 if uid == "r_fl":
                     self.config.floating_rounded = nv
-                    if nv:
-                        if self.config.length_inset_px < 60:
-                            self.config.length_inset_px = 180
-                        self.config.capsule_rim_glow = True
-                        if self.config.material_mode == "native":
-                            self.config.material_mode = "starry"
+                    if nv and self.config.corner_radius < 8:
+                        self.config.corner_radius = 18
+                elif uid == "r_lg":
+                    self.config.material_mode = "liquid_glass" if nv else "native"
+                    self.show_toast(
+                        "已开启：液态光学玻璃材质" if nv else "已恢复：系统原生材质", "ok"
+                    )
                 elif uid == "r_ac":
                     self.config.material_mode = "starry" if nv else "native"
                 elif uid == "r_ic":
                     self.config.sync_icons_style = nv
                 elif uid == "r_tp":
                     self.config.gui_always_on_top = nv
+                elif uid == "r_ec":
+                    self.config.adaptive_eco_fps = nv
                 elif uid == "r_pf":
                     self.config.fx_paint_flow = nv
-                elif uid == "r_px":
                     self.config.fx_parallax = nv
                 elif uid == "r_mt":
                     self.config.fx_shooting_stars = nv
                     self.config.fx_cursor_trail = nv
                 self._mark_dirty()
+
+        imgui.set_cursor_screen_pos(
+            imgui.ImVec2(start_pos.x, start_pos.y + len(left_rows) * row_pitch + 4.0)
+        )
+        if starry_button("rst_p0", "恢复总览默认开关", w, 28.0, icon_kind="rotate"):
+            self._reset_page_defaults(0)
 
     # --- PAGE 1: 240Hz Celestial Meteor Spatial Stage & Scenario Presets ---
     def _page_spatial_dock(
@@ -1350,6 +1562,10 @@ class DockVeilApp:
                 self.engine.pulse_reveal(2.5),
                 self.show_toast("已唤出任务栏 2.5 秒", "info"),
             ),
+            reveal_mode=self.config.reveal_mode,
+            taskbar_thickness_pct=self.config.taskbar_thickness_pct,
+            taskbar_length_pct=self.config.taskbar_length_pct,
+            length_inset_px=self.config.length_inset_px,
         )
         if clicked_edge is not None:
             ok = set_taskbar_location(clicked_edge, restart_explorer_now=False)
@@ -1377,14 +1593,17 @@ class DockVeilApp:
                 f"已应用预设：{PRESETS[p_key]['name']} · {PRESETS[p_key]['subtitle']}", "ok", 3.0
             )
 
-        half_w = (w - 10.0) * 0.5
-        if starry_button("reflow_max", "适配已最大化窗口", half_w, 30.0, icon_kind="expand"):
+        btn_w = (w - 16.0) / 3.0
+        if starry_button("reflow_max", "适配最大化窗", btn_w, 30.0, icon_kind="expand"):
             n = self.engine.reflow_maximized_windows()
             self.show_toast(f"已重新适配 {n} 个最大化窗口", "ok")
-        imgui.same_line(0.0, 10.0)
-        if starry_button("pulse_show", "临时唤出任务栏", half_w, 30.0, gold=True, icon_kind="eye"):
+        imgui.same_line(0.0, 8.0)
+        if starry_button("pulse_show", "临时唤出任务栏", btn_w, 30.0, gold=True, icon_kind="eye"):
             self.engine.pulse_reveal(3.0)
             self.show_toast("已唤出任务栏 3 秒", "info")
+        imgui.same_line(0.0, 8.0)
+        if starry_button("rst_p1", "恢复默认布局", btn_w, 30.0, icon_kind="rotate"):
+            self._reset_page_defaults(1)
 
     # --- PAGE 2: Motion, Timing & Trigger Hotzone ---
     def _page_motion_timing(self, w: float, t_anim: float) -> None:
@@ -1393,11 +1612,35 @@ class DockVeilApp:
             [("always", "始终隐藏"), ("smart_dodge", "智能避让"), ("manual", "手动热键")],
             self.config.hide_mode,
             w,
-            24.0,
+            22.5,
         )
         if ch:
             self.config.hide_mode = mode
             self._mark_dirty()
+
+        ch_rm, rmode = starry_pills(
+            "rmode",
+            [
+                ("overlay", "直接覆盖出现"),
+                ("dodge", "自动避让出现"),
+            ],
+            self.config.reveal_mode,
+            w,
+            22.5,
+            tooltips={
+                "overlay": "任务栏直接悬浮覆盖在最大化窗口上方，窗口全程保持铺满不跳动",
+                "dodge": "任务栏出现时最大化/贴边窗口自动让开位置，继续隐藏后自动恢复原大小",
+            },
+        )
+        if ch_rm:
+            self.config.reveal_mode = rmode
+            self._mark_dirty()
+            self.show_toast(
+                "已设为：自动避让出现（隐藏后自动恢复原大小）"
+                if rmode == "dodge"
+                else "已设为：直接覆盖出现（悬浮不挤压窗口）",
+                "ok",
+            )
 
         ch2, ast = starry_pills(
             "astyle",
@@ -1409,7 +1652,7 @@ class DockVeilApp:
             ],
             self.config.anim_style,
             w,
-            24.0,
+            22.5,
         )
         if ch2:
             self.config.anim_style = ast
@@ -1425,13 +1668,15 @@ class DockVeilApp:
             ],
             self.config.anim_easing,
             w,
-            23.0,
+            22.0,
         )
         if ch3:
             self.config.anim_easing = ease
             self._mark_dirty()
 
-        draw_starry_easing_curve(self.config.anim_easing, self.config.anim_duration_ms, w, t_anim)
+        draw_starry_easing_curve(
+            self.config.anim_easing, self.config.anim_duration_ms, w, t_anim, height=40.0
+        )
 
         cw = (w - 14.0) * 0.5
         p0 = imgui.get_cursor_screen_pos()
@@ -1462,14 +1707,14 @@ class DockVeilApp:
         if c:
             self.config.hide_delay_ms = v
             self._mark_dirty()
-        imgui.set_cursor_screen_pos(imgui.ImVec2(rx, p0.y + 36.5))
+        imgui.set_cursor_screen_pos(imgui.ImVec2(rx, p0.y + 36.0))
         c, v = starry_slider_int(
             "gr", "悬停宽容边距", self.config.hover_grace_px, 0, 42, "%d px", cw, fx=self._fx
         )
         if c:
             self.config.hover_grace_px = v
             self._mark_dirty()
-        imgui.set_cursor_screen_pos(imgui.ImVec2(rx, p0.y + 73.0))
+        imgui.set_cursor_screen_pos(imgui.ImVec2(rx, p0.y + 72.0))
         c, v = starry_toggle(
             "hk_on",
             f"热键 {self._hotkey_label()}",
@@ -1483,6 +1728,10 @@ class DockVeilApp:
             self.config.hotkey_enabled = v
             self._mark_dirty()
 
+        imgui.set_cursor_screen_pos(imgui.ImVec2(p0.x, p0.y + 109.0))
+        if starry_button("rst_p2", "恢复动效与延时默认参数", w, 28.0, icon_kind="rotate"):
+            self._reset_page_defaults(2)
+
     # --- PAGE 3: Glass Material, App Icon Style Sync, Capsule Reflow & Progressive Golden Edge ---
     def _page_material_glow(self, w: float) -> None:
         ch, mm = starry_pills(
@@ -1490,19 +1739,58 @@ class DockVeilApp:
             [
                 ("native", "原生"),
                 ("clear", "清透"),
-                ("acrylic", "深海亚克力"),
-                ("starry", "星夜流光"),
+                ("liquid_glass", "液态玻璃"),
+                ("acrylic", "亚克力"),
+                ("starry", "星夜"),
                 ("solid", "自定义"),
             ],
             self.config.material_mode,
             w,
             27.0,
+            tooltips={
+                "native": "保持 Windows 11 系统原生任务栏材质",
+                "clear": "极简半透清透羽化底色",
+                "liquid_glass": "3D 水滴弯月面凸透镜曲率折射 + 菲涅尔高光棱 + 微棱镜色散与鼠标追随流光",
+                "acrylic": "深海磨砂亚克力质感",
+                "starry": "梵高《星夜》松石青与普鲁士蓝流光油画琉璃",
+                "solid": "自定义任意 RGBA 着色",
+            },
         )
         if ch:
             self.config.material_mode = mm
             self._mark_dirty()
 
-        if self.config.material_mode == "solid":
+        if self.config.material_mode == "liquid_glass":
+            cw_lq = (w - 14.0) * 0.5
+            p_lq = imgui.get_cursor_screen_pos()
+            c_lr, v_lr = starry_slider_int(
+                "liq_ref",
+                "透镜折射与色散曲率",
+                int(round(self.config.liquid_refraction * 100)),
+                35,
+                165,
+                "%d%%",
+                cw_lq,
+                fx=self._fx,
+            )
+            if c_lr:
+                self.config.liquid_refraction = round(v_lr / 100.0, 2)
+                self._mark_dirty()
+            imgui.set_cursor_screen_pos(imgui.ImVec2(p_lq.x + cw_lq + 14.0, p_lq.y))
+            c_lf, v_lf = starry_slider_int(
+                "liq_fr",
+                "玻璃柔焦磨砂度",
+                int(round(self.config.liquid_frost * 100)),
+                0,
+                100,
+                "%d%%",
+                cw_lq,
+                fx=self._fx,
+            )
+            if c_lf:
+                self.config.liquid_frost = round(v_lf / 100.0, 2)
+                self._mark_dirty()
+        elif self.config.material_mode == "solid":
             imgui.set_next_item_width(w)
             cc, nc = imgui.color_edit4(
                 "##mcol",
@@ -1578,6 +1866,45 @@ class DockVeilApp:
             self._mark_dirty()
 
         imgui.set_cursor_screen_pos(imgui.ImVec2(p_ic.x, p_ic2.y + 36.0))
+        snap_m = self.engine.get_snapshot()
+        tb_m = snap_m.taskbars[0] if snap_m.taskbars else None
+        vert_m = (tb_m.edge in ("left", "right")) if tb_m else False
+        raw_thick_px = (tb_m.tb_box.width if vert_m else tb_m.tb_box.height) if tb_m else 72
+        raw_len_px = (tb_m.tb_box.height if vert_m else tb_m.tb_box.width) if tb_m else 1600
+        cur_thick_px = max(28, int(round(raw_thick_px * self.config.taskbar_thickness_pct)))
+        cur_len_px = max(220, int(round(raw_len_px * self.config.taskbar_length_pct)))
+        thick_title = f"任务栏宽度 ({cur_thick_px}px)" if vert_m else f"任务栏高度 ({cur_thick_px}px)"
+        len_title = f"任务栏长度 ({cur_len_px}px)"
+
+        p_sz = imgui.get_cursor_screen_pos()
+        c_th, v_th = starry_slider_int(
+            "tb_th",
+            thick_title,
+            int(round(self.config.taskbar_thickness_pct * 100)),
+            60,
+            100,
+            "%d%%",
+            cw,
+            fx=self._fx,
+        )
+        if c_th:
+            self.config.taskbar_thickness_pct = round(v_th / 100.0, 2)
+            self._mark_dirty()
+        imgui.set_cursor_screen_pos(imgui.ImVec2(p_sz.x + cw + 14.0, p_sz.y))
+        c_ln, v_ln = starry_slider_int(
+            "tb_ln",
+            len_title,
+            int(round(self.config.taskbar_length_pct * 100)),
+            40,
+            100,
+            "%d%%",
+            cw,
+            fx=self._fx,
+        )
+        if c_ln:
+            self.config.taskbar_length_pct = round(v_ln / 100.0, 2)
+            self._mark_dirty()
+
         if self.config.icon_idle_dim:
             p_sl = imgui.get_cursor_screen_pos()
             c_op, v_op = starry_slider_int(
@@ -1623,16 +1950,16 @@ class DockVeilApp:
                 self._mark_dirty()
 
         p0 = imgui.get_cursor_screen_pos()
-        # Left Column: True XAML Reflow Floating Capsule
+        # Left Column: Clean Independent Floating Capsule
         c, v = starry_toggle(
             "fl_on",
-            "悬浮胶囊收缩重排",
+            "悬浮圆角胶囊模式",
             self.config.floating_rounded,
             self._fx,
             CANVAS_W,
             CANVAS_H,
             cw,
-            "动态重排 Win11 XAML 内容桥，让开始按钮、应用图标、系统托盘与时间全部收缩进圆角胶囊内！",
+            "将任务栏轻度内收为圆角悬浮胶囊（默认仅微缩 24px，不强制开启星夜琉璃材质）",
         )
         if c:
             self.config.floating_rounded = v
@@ -1641,34 +1968,34 @@ class DockVeilApp:
         if c:
             self.config.corner_radius = v
             self._mark_dirty()
-        c, v = starry_slider_int("lins", "两端收缩重排边距", self.config.length_inset_px, 0, 520, "%d px", cw, fx=self._fx)
+        c, v = starry_slider_int("lins", "胶囊两端微缩", self.config.length_inset_px, 0, 360, "%d px", cw, fx=self._fx)
         if c:
             self.config.length_inset_px = v
             self._mark_dirty()
-        c, v = starry_slider_int("egap", "外缘悬浮微缝", self.config.edge_gap_px, 0, 12, "%d px", cw, fx=self._fx)
+        c, v = starry_slider_int("egap", "外缘悬浮微缝", self.config.edge_gap_px, 0, 14, "%d px", cw, fx=self._fx)
         if c:
             self.config.edge_gap_px = v
             self._mark_dirty()
 
-        # Right Column: Progressive Growing & Magnetic Golden Edge Glow
+        # Right Column: Living Sunlit Willow-Catkin & Tyndall Edge Light
         rx = p0.x + cw + 14.0
         imgui.set_cursor_screen_pos(imgui.ImVec2(rx, p0.y))
         c, v = starry_toggle(
             "gl_on",
-            "渐进呼吸金边",
+            "晨晖柳絮浮光",
             self.config.edge_glow_enabled,
             self._fx,
             CANVAS_W,
             CANVAS_H,
             cw,
-            "远离时暗短纤细微呼吸，鼠标靠近时自动渐亮、伸长、加粗并点亮中央星芒热区",
+            "鼠标靠近屏幕边缘时，浮现温暖柔和的丁达尔光雾与随微风、光标气流轻盈摇曳的发光柳絮绒羽",
         )
         if c:
             self.config.edge_glow_enabled = v
             self._mark_dirty()
         imgui.set_cursor_screen_pos(imgui.ImVec2(rx, p0.y + 35.0))
         c, v = starry_slider_int(
-            "gth", "基准粗细 (靠近加粗)", self.config.edge_glow_thickness, 1, 8, "%d px", cw, fx=self._fx
+            "gth", "柔晖扩散深度", self.config.edge_glow_thickness, 1, 8, "%d 级", cw, fx=self._fx
         )
         if c:
             self.config.edge_glow_thickness = v
@@ -1676,9 +2003,9 @@ class DockVeilApp:
         imgui.set_cursor_screen_pos(imgui.ImVec2(rx, p0.y + 71.0))
         c, v = starry_slider_int(
             "glen",
-            "基准长度 (远短近长)",
+            "柳絮漫游范围",
             int(round(self.config.edge_glow_length_pct * 100)),
-            8,
+            12,
             100,
             "%d%%",
             cw,
@@ -1694,6 +2021,10 @@ class DockVeilApp:
         if c:
             self.config.edge_glow_hover_alpha = round(v, 2)
             self._mark_dirty()
+
+        imgui.set_cursor_screen_pos(imgui.ImVec2(p0.x, p0.y + 146.0))
+        if starry_button("rst_p3", "恢复材质、尺寸与光效默认参数", w, 28.0, icon_kind="rotate"):
+            self._reset_page_defaults(3)
 
     # --- PAGE 4: Native Windows 11 26H2 Taskbar Registry Controls ---
     def _page_native_26h2(self, w: float) -> None:
@@ -1736,12 +2067,49 @@ class DockVeilApp:
             self.show_toast("已更新 26H2 任务栏图标尺寸", "ok")
 
         imgui.set_cursor_screen_pos(imgui.ImVec2(p0.x, p0.y + 34.0))
+        snap_n = self.engine.get_snapshot()
+        tb_n = snap_n.taskbars[0] if snap_n.taskbars else None
+        vert_n = (tb_n.edge in ("left", "right")) if tb_n else (cur_edge in ("left", "right"))
+        raw_th_n = (tb_n.tb_box.width if vert_n else tb_n.tb_box.height) if tb_n else 72
+        raw_ln_n = (tb_n.tb_box.height if vert_n else tb_n.tb_box.width) if tb_n else 1600
+        px_th_n = max(28, int(round(raw_th_n * self.config.taskbar_thickness_pct)))
+        px_ln_n = max(220, int(round(raw_ln_n * self.config.taskbar_length_pct)))
+
+        p_dim = imgui.get_cursor_screen_pos()
+        c_nth, v_nth = starry_slider_int(
+            "ntb_th",
+            f"{'任务栏宽度' if vert_n else '任务栏高度'} ({px_th_n}px)",
+            int(round(self.config.taskbar_thickness_pct * 100)),
+            60,
+            100,
+            "%d%%",
+            cw,
+            fx=self._fx,
+        )
+        if c_nth:
+            self.config.taskbar_thickness_pct = round(v_nth / 100.0, 2)
+            self._mark_dirty()
+        imgui.set_cursor_screen_pos(imgui.ImVec2(p_dim.x + cw + 12.0, p_dim.y))
+        c_nln, v_nln = starry_slider_int(
+            "ntb_ln",
+            f"任务栏长度 ({px_ln_n}px)",
+            int(round(self.config.taskbar_length_pct * 100)),
+            40,
+            100,
+            "%d%%",
+            cw,
+            fx=self._fx,
+        )
+        if c_nln:
+            self.config.taskbar_length_pct = round(v_nln / 100.0, 2)
+            self._mark_dirty()
+
         ch_c, nc = starry_pills(
             "ncmb",
             [("0", "始终合并"), ("1", "满时合并"), ("2", "从不合并")],
             str(self._native.combine_mode),
             w,
-            26.0,
+            24.0,
         )
         if ch_c:
             set_taskbar_combine(int(nc))
@@ -1783,12 +2151,16 @@ class DockVeilApp:
                 self._native = read_native_settings()
 
         imgui.set_cursor_screen_pos(imgui.ImVec2(p1.x, p1.y + 74.0))
-        if starry_button("rst_exp", "重启资源管理器", cw, 30.0, gold=True, icon_kind="rotate"):
+        nb_w = (w - 16.0) / 3.0
+        if starry_button("rst_p4", "恢复本页默认", nb_w, 30.0, icon_kind="rotate"):
+            self._reset_page_defaults(4)
+        imgui.same_line(0.0, 8.0)
+        if starry_button("rst_exp", "重启资源管理器", nb_w, 30.0, gold=True, icon_kind="rotate"):
             restart_explorer()
             self.engine.force_rescan()
             self.show_toast("正在重启 explorer.exe（托盘与句柄将自动重连）...", "info", 3.0)
-        imgui.same_line(0.0, 12.0)
-        if starry_button("open_sys", "系统任务栏设置", cw, 30.0, icon_kind="gear"):
+        imgui.same_line(0.0, 8.0)
+        if starry_button("open_sys", "系统任务栏设置", nb_w, 30.0, icon_kind="gear"):
             open_windows_taskbar_settings()
 
     # --- PAGE 5: Painting Moods, Tray & Performance Settings ---
@@ -1864,18 +2236,7 @@ class DockVeilApp:
                 self.show_toast("生成桌面快捷方式失败", "warn")
         imgui.same_line(0.0, 16.0)
         if starry_button("rst_art_def", "恢复默认星夜画境", cw, 28.0, icon_kind="rotate"):
-            self.config.painting_palette = "starry_classic"
-            self.config.fx_paint_flow = True
-            self.config.fx_parallax = True
-            self.config.fx_starlight = True
-            self.config.fx_shooting_stars = True
-            self.config.fx_stardust = True
-            self.config.fx_constellations = True
-            self.config.fx_cursor_trail = True
-            self.config.fx_click_ripple = True
-            self.engine.set_theme_accent_rgb(_palette_accent_rgb("starry_classic"))
-            self._mark_dirty()
-            self.show_toast("已恢复经典《星夜》油画色调与动态特效", "ok")
+            self._reset_page_defaults(5)
 
         imgui.set_cursor_screen_pos(imgui.ImVec2(p0.x, p0.y + 170.0))
         if self._font_small is not None:

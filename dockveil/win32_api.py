@@ -18,6 +18,7 @@ GWL_STYLE = -16
 GWL_EXSTYLE = -20
 
 WS_CAPTION = 0x00C00000
+WS_THICKFRAME = 0x00040000
 WS_POPUP = 0x80000000
 WS_VISIBLE = 0x10000000
 
@@ -27,10 +28,17 @@ WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_LAYERED = 0x00080000
 WS_EX_NOACTIVATE = 0x08000000
 
+LWA_COLORKEY = 0x00000001
 LWA_ALPHA = 0x00000002
+
+WDA_NONE = 0x00000000
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
+PW_RENDERFULLCONTENT = 0x00000002
+SRCCOPY = 0x00CC0020
 
 SW_HIDE = 0
 SW_SHOWNORMAL = 1
+SW_MAXIMIZE = 3
 SW_SHOWNOACTIVATE = 4
 SW_SHOW = 5
 SW_MINIMIZE = 6
@@ -46,6 +54,7 @@ SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 SWP_SHOWWINDOW = 0x0040
+SWP_ASYNCWINDOWPOS = 0x4000
 
 SPI_SETWORKAREA = 0x002F
 SPI_GETWORKAREA = 0x0030
@@ -182,6 +191,9 @@ user32.IsIconic.restype = wintypes.BOOL
 user32.IsZoomed.argtypes = [wintypes.HWND]
 user32.IsZoomed.restype = wintypes.BOOL
 
+user32.IsHungAppWindow.argtypes = [wintypes.HWND]
+user32.IsHungAppWindow.restype = wintypes.BOOL
+
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
 user32.GetWindowRect.restype = wintypes.BOOL
 
@@ -224,6 +236,25 @@ user32.SetLayeredWindowAttributes.restype = wintypes.BOOL
 
 user32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
 user32.SetWindowRgn.restype = ctypes.c_int
+
+user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+user32.PrintWindow.restype = wintypes.BOOL
+
+user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+
+gdi32.BitBlt.argtypes = [
+    wintypes.HDC,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.HDC,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.DWORD,
+]
+gdi32.BitBlt.restype = wintypes.BOOL
 
 gdi32.CreateRectRgn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
 gdi32.CreateRectRgn.restype = wintypes.HRGN
@@ -507,6 +538,23 @@ def get_primary_work_area() -> Box:
     return Box(rc.left, rc.top, rc.right, rc.bottom)
 
 
+def get_monitor_work_area(hmonitor: int) -> Box | None:
+    if not hmonitor:
+        return None
+    mi = MONITORINFO()
+    mi.cbSize = ctypes.sizeof(MONITORINFO)
+    if user32.GetMonitorInfoW(hmonitor, ctypes.byref(mi)):
+        return Box(mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom)
+    return None
+
+
+def is_window_hung(hwnd: int) -> bool:
+    try:
+        return bool(user32.IsHungAppWindow(hwnd))
+    except Exception:
+        return False
+
+
 def set_work_area(box: Box, broadcast: bool = False) -> bool:
     rc = box.to_rect()
     flags = SPIF_SENDCHANGE if broadcast else 0
@@ -523,9 +571,10 @@ def set_window_alpha(hwnd: int, alpha: int) -> None:
 
 def clear_window_layered(hwnd: int) -> None:
     ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-    if ex & WS_EX_LAYERED:
-        user32.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)
-        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex & ~WS_EX_LAYERED)
+    if ex & (WS_EX_LAYERED | WS_EX_TRANSPARENT):
+        if ex & WS_EX_LAYERED:
+            user32.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex & ~(WS_EX_LAYERED | WS_EX_TRANSPARENT))
 
 
 CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 0x00000002
@@ -672,6 +721,9 @@ def apply_taskbar_material(hwnd: int, mode: str, rgba: list[float]) -> bool:
         policy = ACCENT_POLICY(ACCENT_DISABLED, 0, 0, 0)
     elif mode == "clear":
         policy = ACCENT_POLICY(ACCENT_ENABLE_TRANSPARENTGRADIENT, 2, 0x01000000, 0)
+    elif mode == "liquid_glass":
+        # Pure grain-free DWM Gaussian optical crystal blur with faint icy-champagne sheen
+        policy = ACCENT_POLICY(ACCENT_ENABLE_BLURBEHIND, 2, 0x12FFF6EC, 0)
     elif mode == "blur":
         abgr = rgba_floats_to_abgr_u32(rgba)
         policy = ACCENT_POLICY(ACCENT_ENABLE_BLURBEHIND, 2, abgr, 0)

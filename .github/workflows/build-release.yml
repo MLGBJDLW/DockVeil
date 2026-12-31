@@ -93,6 +93,7 @@ jobs:
             "launch.vbs",
             "start.bat",
             "README.md",
+            "CHANGELOG.md",
             "CREDITS.md",
             "LICENSE",
             "dockveil",
@@ -145,11 +146,25 @@ jobs:
             "${{ inputs.release_tag }}"
           }
 
-          $notes = @"
-          ## DockVeil $tag — Windows 11 星夜浮窗任务栏控制器
+          $tagNoV = $tag.TrimStart('v')
+          $changelogBlock = ""
+          if (Test-Path "CHANGELOG.md") {
+            $clRaw = Get-Content -Path "CHANGELOG.md" -Raw -Encoding UTF8
+            $pattern = "(?ms)^##\s+\[?v?$([regex]::Escape($tagNoV))\]?[^\r\n]*\r?\n(.*?)(?=^##\s+|\z)"
+            $m = [regex]::Match($clRaw, $pattern)
+            if ($m.Success) {
+              $sec = $m.Groups[1].Value.Trim()
+              if ($sec) {
+                $changelogBlock = "$sec`n`n---`n`n"
+              }
+            }
+          }
 
-          ### 附件说明
-          - **`DockVeil-windows-x64.zip`**（推荐）：完整便携包（已含原生编译好的 `DockVeil.exe`、全部源码与星夜素材），解压后运行 `setup.bat` 即可在其他 Windows 11 电脑免编译器开箱即用。
+          $notesTemplate = @'
+          ## DockVeil __TAG__ — Windows 11 星夜浮窗任务栏控制器
+
+          __CHANGELOG__### 附件说明
+          - **`DockVeil-windows-x64.zip`**（推荐）：完整便携包（已含原生编译好的 `DockVeil.exe`、全部源码、更新日志与星夜素材），解压后运行 `setup.bat` 即可在其他 Windows 11 电脑免编译器开箱即用。
           - **`DockVeil.exe`**：独立原生 Win32 单进程启动宿主（内嵌星夜勋章图标与版本信息，任务管理器显示 `DockVeil`），放入 `git clone` 后的仓库根目录即可直接使用。
           - **`SHA256SUMS.txt`**：文件完整性校验值。
 
@@ -158,8 +173,9 @@ jobs:
           2. 解压 `DockVeil-windows-x64.zip` 并双击运行 `setup.bat`（自动配置 `.venv` 与 `DockVeil.lnk`）。
           3. 双击 `DockVeil.exe` 或 `DockVeil.lnk` 启动！
 
-          > 详细灵感致谢、素材版权归属与第三方开源许可请查阅仓库内的 [CREDITS.md](./CREDITS.md)。
-          "@
+          > 完整历史更新请见 [CHANGELOG.md](./CHANGELOG.md)；详细灵感致谢、素材版权归属与第三方开源许可请查阅仓库内的 [CREDITS.md](./CREDITS.md)。
+          '@
+          $notes = $notesTemplate.Replace('__TAG__', $tag).Replace('__CHANGELOG__', $changelogBlock)
 
           $notesPath = Join-Path $env:RUNNER_TEMP "release_notes.md"
           $notes | Set-Content -Path $notesPath -Encoding UTF8

@@ -67,16 +67,21 @@ ID_MODE_ALWAYS = 1101
 ID_MODE_DODGE = 1102
 ID_MODE_MANUAL = 1103
 
+ID_REVEAL_OVERLAY = 1151
+ID_REVEAL_DODGE = 1152
+
 ID_PRESET_ZEN = 1201
 ID_PRESET_SMART = 1202
 ID_PRESET_SNAPPY = 1203
 ID_PRESET_FLOAT = 1204
+ID_PRESET_LIQUID = 1205
 
 ID_MAT_NATIVE = 1301
 ID_MAT_CLEAR = 1302
 ID_MAT_ACRYLIC = 1303
 ID_MAT_STARRY = 1304
 ID_MAT_SOLID = 1305
+ID_MAT_LIQUID = 1306
 
 ID_LOC_LEFT = 1401
 ID_LOC_TOP = 1402
@@ -351,6 +356,7 @@ class TrayController:
             return
 
         sub_mode = user32.CreatePopupMenu()
+        sub_reveal = user32.CreatePopupMenu()
         sub_preset = user32.CreatePopupMenu()
         sub_mat = user32.CreatePopupMenu()
         sub_loc = user32.CreatePopupMenu()
@@ -381,28 +387,38 @@ class TrayController:
             user32.CheckMenuRadioItem(sub_mode, ID_MODE_ALWAYS, ID_MODE_MANUAL, mode_id, MFT_RADIOCHECK)
             user32.AppendMenuW(menu, MF_POPUP, int(sub_mode), "隐藏策略")
 
+            # Submenu 1b: Reveal Window Behavior (Overlay vs Dodge)
+            user32.AppendMenuW(sub_reveal, MF_STRING, ID_REVEAL_OVERLAY, "直接覆盖出现 (悬浮于最大化窗口之上)")
+            user32.AppendMenuW(sub_reveal, MF_STRING, ID_REVEAL_DODGE, "自动避让出现 (窗口让位 · 隐藏后恢复原大小)")
+            rev_id = ID_REVEAL_DODGE if st.get("reveal_mode", "overlay") == "dodge" else ID_REVEAL_OVERLAY
+            user32.CheckMenuRadioItem(sub_reveal, ID_REVEAL_OVERLAY, ID_REVEAL_DODGE, rev_id, MFT_RADIOCHECK)
+            user32.AppendMenuW(menu, MF_POPUP, int(sub_reveal), "唤出展现方式")
+
             # Submenu 2: Quick Scenario Presets
-            user32.AppendMenuW(sub_preset, MF_STRING, ID_PRESET_ZEN, "沉浸专注 · 幕帘滑出+微光")
+            user32.AppendMenuW(sub_preset, MF_STRING, ID_PRESET_ZEN, "沉浸专注 · 幕帘滑出+柳絮微光")
+            user32.AppendMenuW(sub_preset, MF_STRING, ID_PRESET_LIQUID, "液态玻璃 · 水滴透镜折射+微缩胶囊")
             user32.AppendMenuW(sub_preset, MF_STRING, ID_PRESET_SMART, "智能避让 · 空闲常驻+亚克力")
             user32.AppendMenuW(sub_preset, MF_STRING, ID_PRESET_SNAPPY, "极客瞬显 · 零延迟极速响应")
-            user32.AppendMenuW(sub_preset, MF_STRING, ID_PRESET_FLOAT, "悬浮琉璃 · 圆角胶囊+毛玻璃")
+            user32.AppendMenuW(sub_preset, MF_STRING, ID_PRESET_FLOAT, "悬浮琉璃 · 星夜油画胶囊")
             user32.AppendMenuW(menu, MF_POPUP, int(sub_preset), "一键场景预设")
 
             # Submenu 3: Taskbar Glass Material
             user32.AppendMenuW(sub_mat, MF_STRING, ID_MAT_NATIVE, "系统原生 (Native)")
             user32.AppendMenuW(sub_mat, MF_STRING, ID_MAT_CLEAR, "清透羽化 (Clear)")
+            user32.AppendMenuW(sub_mat, MF_STRING, ID_MAT_LIQUID, "液态光学玻璃 (Liquid Glass)")
             user32.AppendMenuW(sub_mat, MF_STRING, ID_MAT_ACRYLIC, "深海磨砂亚克力 (Acrylic)")
             user32.AppendMenuW(sub_mat, MF_STRING, ID_MAT_STARRY, "星夜流光琉璃 (Starry)")
             user32.AppendMenuW(sub_mat, MF_STRING, ID_MAT_SOLID, "自定义霓虹着色 (Custom)")
             mat_id = {
                 "native": ID_MAT_NATIVE,
                 "clear": ID_MAT_CLEAR,
+                "liquid_glass": ID_MAT_LIQUID,
                 "acrylic": ID_MAT_ACRYLIC,
                 "starry": ID_MAT_STARRY,
                 "blur": ID_MAT_STARRY,
                 "solid": ID_MAT_SOLID,
             }.get(st.get("material_mode", "native"), ID_MAT_NATIVE)
-            user32.CheckMenuRadioItem(sub_mat, ID_MAT_NATIVE, ID_MAT_SOLID, mat_id, MFT_RADIOCHECK)
+            user32.CheckMenuRadioItem(sub_mat, ID_MAT_NATIVE, ID_MAT_LIQUID, mat_id, MFT_RADIOCHECK)
             user32.AppendMenuW(menu, MF_POPUP, int(sub_mat), "任务栏玻璃材质")
 
             # Submenu 4: Win11 26H2 Dock Position
@@ -424,7 +440,7 @@ class TrayController:
                 menu,
                 MF_STRING | (MF_CHECKED if st.get("edge_glow") else MF_UNCHECKED),
                 ID_TOGGLE_GLOW,
-                "边缘呼吸微光指示条",
+                "边缘晨晖柳絮浮光",
             )
             user32.AppendMenuW(
                 menu,

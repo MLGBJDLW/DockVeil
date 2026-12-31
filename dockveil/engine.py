@@ -28,10 +28,10 @@ from .win32_api import (
     QUNS_BUSY,
     QUNS_PRESENTATION_MODE,
     QUNS_RUNNING_D3D_FULL_SCREEN,
-    SW_HIDE,
-    SW_RESTORE,
     SW_SHOW,
     SW_SHOWNOACTIVATE,
+    SWP_ASYNCWINDOWPOS,
+    SWP_FRAMECHANGED,
     SWP_NOACTIVATE,
     SWP_NOMOVE,
     SWP_NOSIZE,
@@ -41,7 +41,10 @@ from .win32_api import (
     VK_RWIN,
     WS_CAPTION,
     WS_EX_LAYERED,
+    WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT,
+    WS_THICKFRAME,
     apply_taskbar_material,
     clear_window_layered,
     clear_window_region,
@@ -50,10 +53,12 @@ from .win32_api import (
     get_class_name,
     get_cursor_pos,
     get_extended_frame_box,
+    get_monitor_work_area,
     get_primary_work_area,
     get_process_exe_name,
     get_window_box,
     is_window_cloaked,
+    is_window_hung,
     key_pressed,
     key_was_pressed,
     query_user_notification_state,
@@ -183,6 +188,49 @@ def compute_edge_distance(cursor: tuple[int, int], mon: Box, edge: str) -> int:
     return max(0, mon.bottom - 1 - cy)
 
 
+def _boxes_close(a: Box, b: Box, tol: int = 8) -> bool:
+    return (
+        abs(a.left - b.left) <= tol
+        and abs(a.top - b.top) <= tol
+        and abs(a.right - b.right) <= tol
+        and abs(a.bottom - b.bottom) <= tol
+    )
+
+
+def _fit_zoomed_window(hwnd: int, target: Box) -> bool:
+    """Resize an already-maximized (IsZoomed) window cleanly to target work-area without flash."""
+    box = get_window_box(hwnd)
+    ext = get_extended_frame_box(hwnd)
+    if not box or not ext:
+        return False
+    if (
+        abs(ext.left - target.left) <= 1
+        and abs(ext.top - target.top) <= 1
+        and abs(ext.right - target.right) <= 1
+        and abs(ext.bottom - target.bottom) <= 1
+    ):
+        return False
+    pad_l = max(0, ext.left - box.left)
+    pad_t = max(0, ext.top - box.top)
+    pad_r = max(0, box.right - ext.right)
+    pad_b = max(0, box.bottom - ext.bottom)
+    tx = target.left - pad_l
+    ty = target.top - pad_t
+    tw = target.width + pad_l + pad_r
+    th = target.height + pad_t + pad_b
+    return bool(
+        user32.SetWindowPos(
+            hwnd,
+            None,
+            tx,
+            ty,
+            tw,
+            th,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS,
+        )
+    )
+
+
 @dataclass
 class TaskbarTrack:
     hwnd: int
@@ -191,6 +239,8 @@ class TaskbarTrack:
     mon_full: Box
     tb_box: Box
     edge: str
+    active_box: Box = field(default_factory=lambda: Box(0, 0, 1920, 48))
+    docked_work: Box = field(default_factory=lambda: Box(0, 0, 1920, 1080))
     progress: float = 1.0
     anim_start_progress: float = 1.0
     anim_target: float = 1.0
@@ -200,7 +250,12 @@ class TaskbarTrack:
     leave_time: float | None = None
     force_reveal_until: float = 0.0
     is_shown_win32: bool = True
+    is_cloaked_hidden: bool = False
     is_layered_win32: bool = False
+    is_clickthrough_win32: bool = False
+    work_area_yielded: bool = False
+    applied_work_area: Box | None = None
+    yielded_snapped: dict[int, tuple[Box, Box]] = field(default_factory=dict)
     cursor_proximity: float = 0.0
     has_blocking_window: bool = False
     is_fullscreen: bool = False
@@ -356,34 +411,49 @@ class TaskbarEngine:
 
     def reflow_maximized_windows(self) -> int:
         with self._lock:
-            monitors = list(self._monitors)
+            tracks = list(self._tracks.values())
+            enabled = self.config.enabled
+            expand_wa = self.config.expand_work_area
+            reveal_mode = self.config.reveal_mode
             own_hwnd = self._own_gui_hwnd
-        if not monitors:
-            monitors = enum_monitors()
+
+        if tracks:
+            total = 0
+            for tr in tracks:
+                want_exp = (
+                    enabled
+                    and expand_wa
+                    and not (reveal_mode == "dodge" and tr.work_area_yielded)
+                )
+                want_box = tr.mon_full if want_exp else tr.docked_work
+                set_work_area(want_box, broadcast=False)
+                tr.applied_work_area = want_box
+                total += self._reflow_monitor_windows(tr, expand=want_exp)
+            self.log(f"已重新适配 {total} 个窗口")
+            return total
+
+        monitors = enum_monitors()
         primary = next((m for m in monitors if m.is_primary), monitors[0] if monitors else None)
         if not primary:
             return 0
+        target_box = primary.work
         count = 0
 
         def _pred(h: int) -> bool:
             if h == own_hwnd or not user32.IsWindowVisible(h) or user32.IsIconic(h):
                 return False
-            if not user32.IsZoomed(h) or is_window_cloaked(h):
+            if not user32.IsZoomed(h) or is_window_cloaked(h) or is_window_hung(h):
                 return False
             cls = get_class_name(h)
             if cls in IGNORE_WINDOW_CLASSES:
                 return False
-            if user32.MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != primary.hmonitor:
+            if int(user32.MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) or 0) != primary.hmonitor:
                 return False
             return True
 
         for h in enum_windows(_pred):
-            try:
-                user32.ShowWindow(h, SW_RESTORE)
-                user32.ShowWindow(h, 3)  # SW_MAXIMIZE
+            if _fit_zoomed_window(h, target_box):
                 count += 1
-            except Exception:
-                pass
         self.log(f"已重新适配 {count} 个最大化窗口")
         return count
 
@@ -438,7 +508,11 @@ class TaskbarEngine:
                 t0 = time.perf_counter()
                 self._pump_messages(msg)
                 self._sync_hotkey()
-                animating, near_edge = self._tick(t0)
+                try:
+                    animating, near_edge = self._tick(t0)
+                except Exception as exc:
+                    self.log(f"引擎帧异常已自动恢复: {type(exc).__name__}")
+                    animating, near_edge = False, False
 
                 if animating:
                     # Native high-refresh animation (up to 240Hz -> 4.16ms step)
@@ -532,13 +606,14 @@ class TaskbarEngine:
                 tb_box = get_window_box(h)
                 if not tb_box or tb_box.width <= 0 or tb_box.height <= 0:
                     continue
-                hmon = int(user32.MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST))
+                hmon = int(user32.MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) or 0)
                 mon = mon_map.get(hmon) or (monitors[0] if monitors else None)
                 if not mon:
                     continue
                 edge = detect_edge(mon.full, tb_box)
+                docked_work = compute_docked_work_area(mon.full, tb_box, edge)
                 if is_primary:
-                    self._primary_docked_work = compute_docked_work_area(mon.full, tb_box, edge)
+                    self._primary_docked_work = docked_work
 
                 existing = self._tracks.get(h)
                 raw_bridge = user32.FindWindowExW(
@@ -547,6 +622,8 @@ class TaskbarEngine:
                 bridge_h = int(raw_bridge) if raw_bridge else 0
                 if existing is None:
                     ex = user32.GetWindowLongW(h, GWL_EXSTYLE)
+                    is_vis = bool(user32.IsWindowVisible(h))
+                    init_p = 1.0 if (is_vis or not self.config.enabled) else 0.0
                     tr = TaskbarTrack(
                         hwnd=h,
                         is_primary=is_primary,
@@ -554,23 +631,37 @@ class TaskbarEngine:
                         mon_full=mon.full,
                         tb_box=tb_box,
                         edge=edge,
+                        active_box=tb_box,
+                        docked_work=docked_work,
+                        progress=init_p,
+                        anim_start_progress=init_p,
+                        anim_target=init_p,
                         bridge_hwnd=bridge_h,
-                        is_shown_win32=bool(user32.IsWindowVisible(h)),
+                        is_shown_win32=is_vis,
                         is_layered_win32=bool(ex & WS_EX_LAYERED),
+                        is_clickthrough_win32=bool(ex & WS_EX_TRANSPARENT),
                     )
                     self._tracks[h] = tr
                     self.log(
                         f"发现{'主' if is_primary else '副'}屏任务栏 · 停靠{EDGE_LABELS_ZH.get(edge, edge)} ({tb_box.width}x{tb_box.height})"
                     )
                 else:
-                    if existing.edge != edge:
-                        self.log(f"检测到任务栏切换至{EDGE_LABELS_ZH.get(edge, edge)}停靠")
+                    if (
+                        existing.edge != edge
+                        or existing.tb_box != tb_box
+                        or existing.mon_full != mon.full
+                    ):
+                        if existing.edge != edge:
+                            self.log(f"检测到任务栏切换至{EDGE_LABELS_ZH.get(edge, edge)}停靠")
                         existing.last_rgn_key = None
                         existing.last_bridge_rect = None
+                        existing.is_cloaked_hidden = False
+                        existing.applied_work_area = None
                     existing.hmonitor = mon.hmonitor
                     existing.mon_full = mon.full
                     existing.tb_box = tb_box
                     existing.edge = edge
+                    existing.docked_work = docked_work
                     if bridge_h:
                         existing.bridge_hwnd = bridge_h
 
@@ -605,7 +696,10 @@ class TaskbarEngine:
         self, tracks: list[TaskbarTrack], check_max: bool, check_overlap: bool, check_fs: bool
     ) -> None:
         for tr in tracks:
-            tr.has_blocking_window = False
+            tr.has_blocking_window = bool(check_overlap) and any(
+                user32.IsWindow(sh) and user32.IsWindowVisible(sh) and not user32.IsIconic(sh)
+                for sh in tr.yielded_snapped
+            )
             tr.is_fullscreen = False
 
         fg = int(user32.GetForegroundWindow() or 0)
@@ -614,7 +708,7 @@ class TaskbarEngine:
             if fg_cls not in IGNORE_WINDOW_CLASSES and not is_window_cloaked(fg):
                 fg_box = get_window_box(fg)
                 if fg_box:
-                    fg_mon = int(user32.MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST))
+                    fg_mon = int(user32.MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) or 0)
                     style = user32.GetWindowLongW(fg, GWL_STYLE)
                     borderless_full = not (style & WS_CAPTION)
                     quns = -1
@@ -656,11 +750,16 @@ class TaskbarEngine:
             mon_tracks = by_mon.get(hmon)
             if not mon_tracks:
                 return False
-            if check_max and user32.IsZoomed(h):
+            is_zoomed = bool(user32.IsZoomed(h))
+            if check_max and is_zoomed:
                 for tr in mon_tracks:
                     tr.has_blocking_window = True
                 return False
             if check_overlap:
+                if is_zoomed:
+                    for tr in mon_tracks:
+                        if tr.work_area_yielded:
+                            tr.has_blocking_window = True
                 wbox = get_extended_frame_box(h)
                 if wbox and wbox.width > 40 and wbox.height > 40:
                     for tr in mon_tracks:
@@ -669,6 +768,194 @@ class TaskbarEngine:
             return False
 
         enum_windows(_inspect)
+
+    def _reflow_monitor_windows(self, tr: TaskbarTrack, expand: bool) -> int:
+        """
+        Deterministically fit maximized (IsZoomed) and full-edge Aero-Snapped windows on
+        `tr.hmonitor` to either `tr.mon_full` (`expand=True`) or `tr.docked_work` (`expand=False`).
+        """
+        target = tr.mon_full if expand else tr.docked_work
+        own_hwnd = self._own_gui_hwnd
+        skip_hwnds = {
+            own_hwnd,
+            tr.hwnd,
+            tr.glow.hwnd,
+            tr.veil._underlay.hwnd,
+            tr.veil._overlay.hwnd,
+        }
+        fg = int(user32.GetForegroundWindow() or 0)
+        fs_fg = fg if tr.is_fullscreen else 0
+        count = 0
+
+        if expand and tr.yielded_snapped:
+            for sh, (orig_box, yielded_box) in list(tr.yielded_snapped.items()):
+                if (
+                    user32.IsWindow(sh)
+                    and user32.IsWindowVisible(sh)
+                    and not user32.IsIconic(sh)
+                    and not user32.IsZoomed(sh)
+                    and not is_window_hung(sh)
+                ):
+                    cur_b = get_window_box(sh)
+                    if cur_b and _boxes_close(cur_b, yielded_box, tol=10):
+                        if user32.SetWindowPos(
+                            sh,
+                            None,
+                            orig_box.left,
+                            orig_box.top,
+                            orig_box.width,
+                            orig_box.height,
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                        ):
+                            count += 1
+            tr.yielded_snapped.clear()
+
+        mon = tr.mon_full
+        docked = tr.docked_work
+        edge = tr.edge
+
+        def _visit(h: int) -> bool:
+            nonlocal count
+            if h in skip_hwnds or h == fs_fg:
+                return False
+            if not user32.IsWindowVisible(h) or user32.IsIconic(h):
+                return False
+            ex = user32.GetWindowLongW(h, GWL_EXSTYLE)
+            if ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT):
+                return False
+            cls = get_class_name(h)
+            if cls in IGNORE_WINDOW_CLASSES or cls in SHELL_POPUP_CLASSES:
+                return False
+            if is_window_cloaked(h) or is_window_hung(h):
+                return False
+            if int(user32.MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) or 0) != tr.hmonitor:
+                return False
+
+            if user32.IsZoomed(h):
+                if _fit_zoomed_window(h, target):
+                    count += 1
+                return False
+
+            if not expand and h not in tr.yielded_snapped:
+                st = user32.GetWindowLongW(h, GWL_STYLE)
+                if not ((st & WS_CAPTION) and (st & WS_THICKFRAME)):
+                    return False
+                box = get_window_box(h)
+                ext = get_extended_frame_box(h)
+                if not box or not ext or ext.width < 160 or ext.height < 160:
+                    return False
+                full_v = abs(ext.top - mon.top) <= 4 and abs(ext.bottom - mon.bottom) <= 4
+                full_h = abs(ext.left - mon.left) <= 4 and abs(ext.right - mon.right) <= 4
+                if not (full_v or full_h):
+                    return False
+
+                nx, ny, nw, nh = box.left, box.top, box.width, box.height
+                need_snap_yield = False
+                if edge == "right" and ext.right > docked.right + 1 and abs(ext.right - mon.right) <= 6:
+                    delta = ext.right - docked.right
+                    if nw - delta >= 160:
+                        nw -= delta
+                        need_snap_yield = True
+                elif edge == "left" and ext.left < docked.left - 1 and abs(ext.left - mon.left) <= 6:
+                    delta = docked.left - ext.left
+                    if nw - delta >= 160:
+                        nx += delta
+                        nw -= delta
+                        need_snap_yield = True
+                elif edge == "bottom" and ext.bottom > docked.bottom + 1 and abs(ext.bottom - mon.bottom) <= 6:
+                    delta = ext.bottom - docked.bottom
+                    if nh - delta >= 140:
+                        nh -= delta
+                        need_snap_yield = True
+                elif edge == "top" and ext.top < docked.top - 1 and abs(ext.top - mon.top) <= 6:
+                    delta = docked.top - ext.top
+                    if nh - delta >= 140:
+                        ny += delta
+                        nh -= delta
+                        need_snap_yield = True
+
+                if need_snap_yield:
+                    yielded_box = Box(nx, ny, nx + nw, ny + nh)
+                    tr.yielded_snapped[h] = (box, yielded_box)
+                    if user32.SetWindowPos(
+                        h,
+                        None,
+                        nx,
+                        ny,
+                        nw,
+                        nh,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                    ):
+                        count += 1
+            return False
+
+        enum_windows(_visit)
+        return count
+
+    def _sync_monitor_work_areas(
+        self,
+        tracks: list[TaskbarTrack],
+        *,
+        enabled: bool,
+        expand_wa: bool,
+        reveal_mode: str,
+        fs_guard: bool,
+        now: float,
+        is_animating: bool,
+    ) -> None:
+        periodic_due = (not is_animating) and (now - self._last_workarea_check_time >= 0.65)
+        if periodic_due:
+            self._last_workarea_check_time = now
+
+        any_expanded = False
+        for tr in tracks:
+            if not (enabled and expand_wa):
+                tr.work_area_yielded = False
+                want_expanded = False
+            elif reveal_mode == "dodge":
+                fs_blocked = tr.is_fullscreen and fs_guard
+                if not tr.work_area_yielded:
+                    if tr.anim_target > 0.5 and not fs_blocked:
+                        tr.work_area_yielded = True
+                else:
+                    if (tr.anim_target < 0.5 and tr.progress <= 0.02) or fs_blocked:
+                        tr.work_area_yielded = False
+                want_expanded = not tr.work_area_yielded
+            else:
+                tr.work_area_yielded = False
+                want_expanded = True
+
+            if want_expanded:
+                any_expanded = True
+
+            want_box = tr.mon_full if want_expanded else tr.docked_work
+            if tr.applied_work_area != want_box:
+                set_work_area(want_box, broadcast=False)
+                tr.applied_work_area = want_box
+                if tr.is_primary:
+                    self._cached_work_area = want_box
+                self._reflow_monitor_windows(tr, expand=want_expanded)
+            elif periodic_due:
+                cur_wa = get_monitor_work_area(tr.hmonitor) or (
+                    get_primary_work_area() if tr.is_primary else None
+                )
+                if cur_wa is not None and cur_wa != want_box:
+                    set_work_area(want_box, broadcast=False)
+                    if tr.is_primary:
+                        self._cached_work_area = want_box
+                    self._reflow_monitor_windows(tr, expand=want_expanded)
+                elif tr.is_primary and cur_wa is not None:
+                    self._cached_work_area = cur_wa
+
+                if tr.is_cloaked_hidden and user32.IsWindow(tr.hwnd):
+                    ex = user32.GetWindowLongW(tr.hwnd, GWL_EXSTYLE)
+                    need_ex = WS_EX_LAYERED | WS_EX_TRANSPARENT
+                    if (ex & need_ex) != need_ex:
+                        user32.SetWindowLongW(tr.hwnd, GWL_EXSTYLE, ex | need_ex)
+                        user32.SetLayeredWindowAttributes(tr.hwnd, 0, 0, LWA_ALPHA)
+                        set_window_rect_region(tr.hwnd, 0, 0, 0, 0, 0, False)
+
+        self._work_area_expanded = any_expanded
 
     def _tick(self, now: float) -> tuple[bool, bool]:
         # Check if any track is currently mid-animation so we skip heavy background polls!
@@ -691,6 +978,7 @@ class TaskbarEngine:
         show_delay = cfg.show_delay_ms / 1000.0
         hide_delay = cfg.hide_delay_ms / 1000.0
         expand_wa = cfg.expand_work_area
+        reveal_mode = cfg.reveal_mode
         dodge_max = cfg.smart_dodge_maximized
         dodge_ov = cfg.smart_dodge_overlap
         protect_popups = cfg.protect_shell_popups
@@ -699,11 +987,15 @@ class TaskbarEngine:
         per_mon = cfg.per_monitor_independent
         mat_mode = cfg.material_mode
         mat_color = cfg.material_color
+        liq_refr = cfg.liquid_refraction
+        liq_frost = cfg.liquid_frost
         tb_opacity = cfg.taskbar_opacity
         sync_icons = cfg.sync_icons_style
         rim_glow = cfg.capsule_rim_glow
         idle_dim = cfg.icon_idle_dim
         idle_opac = cfg.icon_idle_opacity
+        tb_thick_pct = cfg.taskbar_thickness_pct
+        tb_len_pct = cfg.taskbar_length_pct
         float_round = cfg.floating_rounded
         corner_r = cfg.corner_radius
         len_inset = cfg.length_inset_px
@@ -729,27 +1021,7 @@ class TaskbarEngine:
         if not tracks:
             return False, False
 
-        # Throttled work-area enforcement (every 0.6s when not animating, or immediately on toggle)
         primary_tr = next((t for t in tracks if t.is_primary), None)
-        if primary_tr and not currently_animating:
-            want_wa = enabled and expand_wa
-            if want_wa != self._work_area_expanded or (now - self._last_workarea_check_time >= 0.65):
-                self._last_workarea_check_time = now
-                if want_wa:
-                    cur_wa = get_primary_work_area()
-                    if cur_wa != primary_tr.mon_full:
-                        set_work_area(primary_tr.mon_full, broadcast=False)
-                        self._cached_work_area = primary_tr.mon_full
-                    else:
-                        self._cached_work_area = cur_wa
-                    self._work_area_expanded = True
-                elif self._work_area_expanded:
-                    docked = self._primary_docked_work or compute_docked_work_area(
-                        primary_tr.mon_full, primary_tr.tb_box, primary_tr.edge
-                    )
-                    set_work_area(docked, broadcast=True)
-                    self._cached_work_area = docked
-                    self._work_area_expanded = False
 
         # Detect Win key tap
         if enabled and reveal_win and (key_was_pressed(VK_LWIN) or key_was_pressed(VK_RWIN)):
@@ -794,10 +1066,10 @@ class TaskbarEngine:
 
         for tr in tracks:
             dist = compute_edge_distance(cursor, tr.mon_full, tr.edge)
-            if dist < 260:
+            if dist < (340 if glow_on else 260):
                 near_edge = True
-            tr.cursor_proximity = max(0.0, min(1.0, 1.0 - (dist / 140.0)))
-            glow_prox = max(0.0, min(1.0, 1.0 - (dist / 300.0)))
+            tr.cursor_proximity = max(0.0, min(1.0, 1.0 - (dist / 160.0)))
+            glow_prox = max(0.0, min(1.0, 1.0 - (dist / 340.0)))
 
             if not enabled:
                 desired = 1.0
@@ -827,7 +1099,8 @@ class TaskbarEngine:
                 tr.leave_time = None
             else:
                 in_trigger = (dist <= trigger_px) or (not per_mon and any_mon_triggered)
-                in_bar = tr.tb_box.contains(cursor[0], cursor[1], margin=grace_px)
+                hit_box = tr.active_box if tr.active_box.width > 0 else tr.tb_box
+                in_bar = hit_box.contains(cursor[0], cursor[1], margin=grace_px)
                 if in_bar:
                     near_edge = True
 
@@ -836,7 +1109,7 @@ class TaskbarEngine:
                     tr.reason = "全屏应用防误触"
                     tr.hover_enter_time = None
                 elif tr.progress > 0.15:
-                    if in_bar or in_trigger or (dragging_lmb and tr.tb_box.contains(cursor[0], cursor[1], margin=32)):
+                    if in_bar or in_trigger or (dragging_lmb and hit_box.contains(cursor[0], cursor[1], margin=32)):
                         desired = 1.0
                         tr.leave_time = None
                         tr.reason = "鼠标悬停展开中"
@@ -897,7 +1170,8 @@ class TaskbarEngine:
                         any_animating = True
 
             # Smooth icon hover brightness wake when idle_dim is enabled
-            in_tb_hover = tr.tb_box.contains(cursor[0], cursor[1], margin=24)
+            hit_box_h = tr.active_box if tr.active_box.width > 0 else tr.tb_box
+            in_tb_hover = hit_box_h.contains(cursor[0], cursor[1], margin=24)
             target_h_opac = 1.0 if (not idle_dim or in_tb_hover or popup_active) else max(0.25, min(1.0, idle_opac))
             if abs(target_h_opac - tr.icon_hover_smooth) > 0.005:
                 tr.icon_hover_smooth += (target_h_opac - tr.icon_hover_smooth) * 0.18
@@ -905,7 +1179,7 @@ class TaskbarEngine:
             else:
                 tr.icon_hover_smooth = target_h_opac
 
-            # Clear & Starry/Acrylic modes blend smoothly against our deep Starry Oil Underlay!
+            # Clear & Starry/Acrylic modes blend against Veil underlay; Liquid Glass uses pure optical refraction!
             eff_opacity = tb_opacity * tr.icon_hover_smooth
             if mat_mode == "clear":
                 eff_opacity = min(eff_opacity, 0.72 * tr.icon_hover_smooth)
@@ -916,17 +1190,22 @@ class TaskbarEngine:
                 tr,
                 anim_style=anim_style,
                 tb_opacity=eff_opacity,
+                tb_thick_pct=tb_thick_pct,
+                tb_len_pct=tb_len_pct,
                 float_round=float_round,
                 corner_r=corner_r,
                 len_inset=len_inset,
                 edge_gap=edge_gap,
                 mat_mode=mat_mode,
                 mat_color=mat_color,
+                liq_refr=liq_refr,
+                liq_frost=liq_frost,
                 accent_rgb=self._theme_accent_rgb,
                 sync_icons=sync_icons,
-                rim_glow=rim_glow and (float_round or mat_mode != "native"),
+                rim_glow=rim_glow,
                 mat_changed=mat_changed,
                 is_animating=any_animating,
+                cursor_pos=cursor,
                 now=now,
             )
 
@@ -942,10 +1221,20 @@ class TaskbarEngine:
                     rgb=glow_rgb,
                     alpha_scale=a_base * hide_factor,
                     cursor_pos=cursor if glow_track_cursor else None,
-                    proximity=glow_prox if glow_track_cursor else 0.0,
+                    proximity=glow_prox,
                 )
             else:
                 tr.glow.hide()
+
+        self._sync_monitor_work_areas(
+            tracks,
+            enabled=enabled,
+            expand_wa=expand_wa,
+            reveal_mode=reveal_mode,
+            fs_guard=fs_guard,
+            now=now,
+            is_animating=any_animating,
+        )
 
         if now - self._last_history_time >= 0.10:
             self._last_history_time = now
@@ -963,49 +1252,138 @@ class TaskbarEngine:
         *,
         anim_style: str,
         tb_opacity: float,
+        tb_thick_pct: float,
+        tb_len_pct: float,
         float_round: bool,
         corner_r: int,
         len_inset: int,
         edge_gap: int,
         mat_mode: str,
         mat_color: list[float],
+        liq_refr: float,
+        liq_frost: float,
         accent_rgb: tuple[int, int, int],
         sync_icons: bool,
         rim_glow: bool,
         mat_changed: bool,
         is_animating: bool,
+        cursor_pos: tuple[int, int],
         now: float,
     ) -> None:
         hwnd = tr.hwnd
         p = 0.0 if tr.progress < 0.0 else (1.0 if tr.progress > 1.0 else tr.progress)
         w = tr.tb_box.width
         h = tr.tb_box.height
+        thick_pct = max(0.58, min(1.0, float(tb_thick_pct)))
+        len_pct = max(0.40, min(1.0, float(tb_len_pct)))
+        vertical = tr.edge in ("left", "right")
+        full_span = h if vertical else w
+        auto_inset = max(0, (full_span - int(round(full_span * len_pct))) // 2)
+        eff_len_inset = auto_inset + (max(0, int(len_inset)) if float_round else 0)
 
-        # 1. Compute target XAML ContentBridge bounds for Floating Capsule Mode!
-        # Resizing DesktopWindowContentBridge pulls Start, Apps, System Tray, and Clock inside the capsule!
-        if tr.bridge_hwnd and user32.IsWindow(tr.bridge_hwnd):
-            if float_round and len_inset > 0:
-                if tr.edge in ("left", "right"):
-                    by = min(h // 3, len_inset)
-                    bh = max(160, h - by * 2)
-                    by = (h - bh) // 2
-                    want_bridge = (0, by, w, bh)
-                else:
-                    bx = min(w // 3, len_inset)
-                    bw = max(220, w - bx * 2)
-                    bx = (w - bw) // 2
-                    want_bridge = (bx, 0, bw, h)
+        # 1. Compute target XAML ContentBridge bounds & visible bar/capsule bounds!
+        if eff_len_inset > 0:
+            if vertical:
+                by = min(h // 3, eff_len_inset)
+                bh = max(160, h - by * 2)
+                by = (h - bh) // 2
+                want_bridge = (0, by, w, bh)
             else:
-                want_bridge = (0, 0, w, h)
+                bx = min(w // 3, eff_len_inset)
+                bw = max(220, w - bx * 2)
+                bx = (w - bw) // 2
+                want_bridge = (bx, 0, bw, h)
         else:
             want_bridge = (0, 0, w, h)
 
+        gap = edge_gap if float_round else 0
+        inner_pad = 3 if float_round else 0
+        rad = corner_r if float_round else 0
+        # Extra inner dome cushion so rounded capsule corners never clip top Weather (-6°) or bottom Date!
+        dome_pad = min(16, max(6, int(round(rad * 0.52)))) if (float_round and rad >= 8) else 0
+        if vertical:
+            cap_top = want_bridge[1]
+            cap_bot = want_bridge[1] + want_bridge[3]
+            avail_w = max(32, w - gap - inner_pad)
+            cap_thick = max(32, int(round(avail_w * thick_pct)))
+            if tr.edge == "left":
+                cap_left = gap
+                cap_right = min(w, cap_left + cap_thick)
+            else:
+                cap_right = max(32, w - gap)
+                cap_left = max(0, cap_right - cap_thick)
+            br_y = cap_top + dome_pad
+            br_h = max(140, (cap_bot - cap_top) - dome_pad * 2)
+            shift_x = ((cap_left + cap_right) // 2 - (w // 2)) if (float_round or thick_pct < 0.995) else 0
+            want_bridge = (shift_x, br_y, w, br_h)
+        else:
+            cap_left = want_bridge[0]
+            cap_right = want_bridge[0] + want_bridge[2]
+            avail_h = max(28, h - gap - inner_pad)
+            cap_thick = max(28, int(round(avail_h * thick_pct)))
+            if tr.edge == "top":
+                cap_top = gap
+                cap_bot = min(h, cap_top + cap_thick)
+            else:
+                cap_bot = max(28, h - gap)
+                cap_top = max(0, cap_bot - cap_thick)
+            br_x = cap_left + dome_pad
+            br_w = max(200, (cap_right - cap_left) - dome_pad * 2)
+            shift_y = ((cap_top + cap_bot) // 2 - (h // 2)) if (float_round or thick_pct < 0.995) else 0
+            want_bridge = (br_x, shift_y, br_w, h)
+
+        tr.active_box = Box(
+            tr.tb_box.left + cap_left,
+            tr.tb_box.top + cap_top,
+            tr.tb_box.left + cap_right,
+            tr.tb_box.top + cap_bot,
+        )
+        if tr.edge == "right":
+            tr.docked_work = Box(
+                tr.mon_full.left,
+                tr.mon_full.top,
+                min(tr.mon_full.right, tr.tb_box.left + cap_left),
+                tr.mon_full.bottom,
+            )
+        elif tr.edge == "left":
+            tr.docked_work = Box(
+                max(tr.mon_full.left, tr.tb_box.left + cap_right),
+                tr.mon_full.top,
+                tr.mon_full.right,
+                tr.mon_full.bottom,
+            )
+        elif tr.edge == "bottom":
+            tr.docked_work = Box(
+                tr.mon_full.left,
+                tr.mon_full.top,
+                tr.mon_full.right,
+                min(tr.mon_full.bottom, tr.tb_box.top + cap_top),
+            )
+        else:
+            tr.docked_work = Box(
+                tr.mon_full.left,
+                max(tr.mon_full.top, tr.tb_box.top + cap_bot),
+                tr.mon_full.right,
+                tr.mon_full.bottom,
+            )
+
         if p <= 0.005:
             tr.veil.hide()
-            if tr.is_shown_win32:
-                user32.ShowWindow(hwnd, SW_HIDE)
+            if not tr.is_cloaked_hidden:
+                set_window_rect_region(hwnd, 0, 0, 0, 0, radius=0, redraw=False)
+                ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+                want_ex = ex | WS_EX_LAYERED | WS_EX_TRANSPARENT
+                if ex != want_ex:
+                    user32.SetWindowLongW(hwnd, GWL_EXSTYLE, want_ex)
+                user32.SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA)
+                if not user32.IsWindowVisible(hwnd):
+                    user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+                tr.is_layered_win32 = True
+                tr.is_clickthrough_win32 = True
+                tr.is_cloaked_hidden = True
                 tr.is_shown_win32 = False
                 tr.last_alpha = 0
+                tr.last_rgn_key = (0, 0, 0, 0, 0)
             return
 
         if anim_style == "curtain":
@@ -1014,36 +1392,19 @@ class TaskbarEngine:
             alpha_f = p * tb_opacity
         else:
             alpha_f = tb_opacity
-        alpha_u8 = max(1, min(255, int(round(alpha_f * 255))))
-
-        # Capsule resting bounds inside Shell_TrayWnd client coordinates
-        gap = edge_gap if float_round else 0
-        inner_pad = 3 if float_round else 0
-        rad = corner_r if float_round else 0
-        if tr.edge in ("left", "right"):
-            cap_top = want_bridge[1]
-            cap_bot = want_bridge[1] + want_bridge[3]
-            cap_left = gap if tr.edge == "left" else inner_pad
-            cap_right = (w - inner_pad) if tr.edge == "left" else (w - gap)
-            if float_round:
-                # Center ContentBridge icon spine dead-center between left & right oil-paint rims!
-                cap_center_x = (cap_left + cap_right) // 2
-                shift_x = cap_center_x - (w // 2)
-                want_bridge = (shift_x, want_bridge[1], want_bridge[2], want_bridge[3])
+        veil_alpha_f = alpha_f
+        # In Liquid Glass mode, hide Shell_TrayWnd's opaque gray XAML slab (alpha=2 stays 100% clickable!)
+        # while our optical lens overlay renders the real refracted desktop + razor-sharp unmixed icons!
+        if mat_mode == "liquid_glass":
+            alpha_u8 = 2
         else:
-            cap_left = want_bridge[0]
-            cap_right = want_bridge[0] + want_bridge[2]
-            cap_top = gap if tr.edge == "top" else inner_pad
-            cap_bot = (h - inner_pad) if tr.edge == "top" else (h - gap)
-            if float_round:
-                cap_center_y = (cap_top + cap_bot) // 2
-                shift_y = cap_center_y - (h // 2)
-                want_bridge = (want_bridge[0], shift_y, want_bridge[2], want_bridge[3])
+            alpha_u8 = max(1, min(255, int(round(alpha_f * 255))))
 
         cap_w = max(8, cap_right - cap_left)
         cap_h = max(8, cap_bot - cap_top)
 
-        use_clip = (anim_style in ("curtain", "hybrid") and p < 0.995) or float_round
+        custom_geom = float_round or (thick_pct < 0.995) or (eff_len_inset > 0)
+        use_clip = (anim_style in ("curtain", "hybrid") and p < 0.995) or custom_geom
         rgn_key: tuple | None = None
         veil_clip: tuple[int, int, int, int, int] | None = None
         if use_clip:
@@ -1078,10 +1439,20 @@ class TaskbarEngine:
                     rad,
                 )
 
+        if tr.is_clickthrough_win32 or tr.is_cloaked_hidden:
+            ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            if ex & WS_EX_TRANSPARENT:
+                ex = ex & ~WS_EX_TRANSPARENT
+                user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex)
+            tr.is_layered_win32 = bool(ex & WS_EX_LAYERED)
+            tr.is_clickthrough_win32 = False
+
         if alpha_u8 < 255:
             if not tr.is_layered_win32:
                 ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-                user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED)
+                user32.SetWindowLongW(
+                    hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED) & ~WS_EX_TRANSPARENT
+                )
                 tr.is_layered_win32 = True
             if alpha_u8 != tr.last_alpha:
                 user32.SetLayeredWindowAttributes(hwnd, 0, alpha_u8, LWA_ALPHA)
@@ -1099,11 +1470,13 @@ class TaskbarEngine:
                 set_window_rect_region(hwnd, *rgn_key, redraw=not is_animating)
             tr.last_rgn_key = rgn_key
 
-        if not tr.is_shown_win32:
-            user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+        if tr.is_cloaked_hidden or not tr.is_shown_win32:
+            if not user32.IsWindowVisible(hwnd):
+                user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
             user32.SetWindowPos(
                 hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
             )
+            tr.is_cloaked_hidden = False
             tr.is_shown_win32 = True
 
         # Enforce XAML DesktopWindowContentBridge capsule bounds AFTER Shell_TrayWnd is visible
@@ -1133,9 +1506,13 @@ class TaskbarEngine:
                 )
                 tr.last_bridge_rect = want_bridge
 
-        # Update synchronized dual-plane Van Gogh Oil-Painting TaskbarGlassVeil!
+        # Update synchronized dual-plane Liquid Glass / Van Gogh Oil-Painting TaskbarGlassVeil!
         tr.veil.update(
             taskbar_hwnd=hwnd,
+            tb_box=tr.tb_box,
+            mon_box=tr.mon_full,
+            cap_left=cap_left,
+            cap_top=cap_top,
             screen_x=tr.tb_box.left + cap_left,
             screen_y=tr.tb_box.top + cap_top,
             cap_w=cap_w,
@@ -1148,13 +1525,22 @@ class TaskbarEngine:
             sync_icons=sync_icons,
             rim_glow=rim_glow,
             floating_rounded=float_round,
-            alpha_scale=p,
+            alpha_scale=veil_alpha_f,
             clip_local=veil_clip,
             is_animating=is_animating,
+            liquid_refraction=liq_refr,
+            liquid_frost=liq_frost,
+            cursor_pos=cursor_pos,
+            bridge_rect=want_bridge,
         )
+        # Fail-safe: if PrintWindow hasn't yielded icons yet on initial frame, keep native taskbar visible
+        if mat_mode == "liquid_glass" and not tr.veil.has_live_liquid_icons:
+            fb_a = max(1, min(255, int(round(veil_alpha_f * 255))))
+            user32.SetLayeredWindowAttributes(hwnd, 0, fb_a, LWA_ALPHA)
+            tr.last_alpha = fb_a
 
         if not is_animating:
-            if mat_mode not in ("native", "starry"):
+            if mat_mode not in ("native", "starry", "liquid_glass"):
                 if mat_changed or (now - tr.last_material_apply >= 0.65):
                     apply_taskbar_material(hwnd, mat_mode, mat_color)
                     tr.last_material_apply = now
@@ -1192,6 +1578,8 @@ class TaskbarEngine:
                     clear_window_region(tr.hwnd)
                     clear_window_layered(tr.hwnd)
                     tr.is_layered_win32 = False
+                    tr.is_clickthrough_win32 = False
+                    tr.is_cloaked_hidden = False
                     if reset_material:
                         apply_taskbar_material(tr.hwnd, "native", [0.0, 0.0, 0.0, 0.0])
                     user32.ShowWindow(tr.hwnd, SW_SHOW)
@@ -1212,9 +1600,17 @@ class TaskbarEngine:
                 except Exception:
                     pass
 
-        if self._work_area_expanded and docked is not None:
+            try:
+                set_work_area(tr.docked_work, broadcast=True)
+                tr.applied_work_area = tr.docked_work
+                tr.work_area_yielded = False
+                self._reflow_monitor_windows(tr, expand=False)
+            except Exception:
+                pass
+
+        if not tracks and self._work_area_expanded and docked is not None:
             try:
                 set_work_area(docked, broadcast=True)
             except Exception:
                 pass
-            self._work_area_expanded = False
+        self._work_area_expanded = False

@@ -64,7 +64,14 @@ def read_native_settings() -> NativeTaskbarSettings:
     return NativeTaskbarSettings(
         location=_read_dword(winreg.HKEY_CURRENT_USER, ADV_KEY, "TaskbarLocation", 3),
         alignment=_read_dword(winreg.HKEY_CURRENT_USER, ADV_KEY, "TaskbarAl", 1),
-        size=_read_dword(winreg.HKEY_CURRENT_USER, ADV_KEY, "TaskbarSize", 0),
+        size=(
+            1
+            if (
+                _read_dword(winreg.HKEY_CURRENT_USER, ADV_KEY, "TaskbarSize", 0) == 1
+                or _read_dword(winreg.HKEY_CURRENT_USER, ADV_KEY, "TaskbarSmallIcons", 0) == 1
+            )
+            else 0
+        ),
         small_icons=_read_dword(winreg.HKEY_CURRENT_USER, ADV_KEY, "TaskbarSmallIcons", 0),
         combine_mode=_read_dword(winreg.HKEY_CURRENT_USER, ADV_KEY, "TaskbarGlomLevel", 0),
         search_mode=_read_dword(winreg.HKEY_CURRENT_USER, SEARCH_KEY, "SearchboxTaskbarMode", 2),
@@ -107,10 +114,12 @@ def set_taskbar_alignment(align: int) -> bool:
 
 
 def set_taskbar_size(size: int) -> bool:
-    ok = _write_dword(winreg.HKEY_CURRENT_USER, ADV_KEY, "TaskbarSize", size)
-    if ok:
+    val = 1 if int(size) else 0
+    ok1 = _write_dword(winreg.HKEY_CURRENT_USER, ADV_KEY, "TaskbarSize", val)
+    ok2 = _write_dword(winreg.HKEY_CURRENT_USER, ADV_KEY, "TaskbarSmallIcons", val)
+    if ok1 or ok2:
         broadcast_setting_change("TraySettings")
-    return ok
+    return ok1 or ok2
 
 
 def set_taskbar_combine(mode: int) -> bool:

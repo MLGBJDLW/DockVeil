@@ -28,6 +28,8 @@ class DockVeilConfig:
 
     # Smart Behaviors
     expand_work_area: bool = True
+    # "overlay" (直接覆盖出现，不挤压窗口) | "dodge" (自动避让出现，隐藏后恢复原尺寸)
+    reveal_mode: str = "overlay"
     smart_dodge_maximized: bool = True
     smart_dodge_overlap: bool = True
     protect_shell_popups: bool = True
@@ -43,22 +45,28 @@ class DockVeilConfig:
     hotkey_vk: int = 0x54  # 'T' -> Ctrl+Alt+T
 
     # --- Visual & Material Effects on Taskbar & App Icons ---
-    # "native" | "clear" | "acrylic" | "starry" | "solid"
+    # "native" | "clear" | "liquid_glass" | "acrylic" | "starry" | "solid"
     material_mode: str = "native"
     material_color: list[float] = field(default_factory=lambda: [0.05, 0.14, 0.28, 0.62])
+    liquid_refraction: float = 1.05  # 0.35 .. 1.60 Snell meniscus refraction & dispersion
+    liquid_frost: float = 0.12       # 0.00 (pure water crystal) .. 1.00 (frosted ice lens)
     taskbar_opacity: float = 1.0  # 0.25 .. 1.0
 
     # App Icon Style Sync & Dynamic Hover Brightness
     sync_icons_style: bool = True
-    capsule_rim_glow: bool = True
+    capsule_rim_glow: bool = False
     icon_idle_dim: bool = False
     icon_idle_opacity: float = 0.58  # 0.25 .. 0.95 when mouse is away
 
+    # Custom Taskbar Dimensions (works in both Normal & Capsule modes!)
+    taskbar_thickness_pct: float = 1.0  # 0.60 .. 1.00 (height on top/bottom, width on left/right)
+    taskbar_length_pct: float = 1.0     # 0.40 .. 1.00 (span along the docked screen edge)
+
     # Floating Pill / Rounded Region (with real XAML ContentBridge layout reflow!)
     floating_rounded: bool = False
-    corner_radius: int = 28
-    length_inset_px: int = 180
-    edge_gap_px: int = 5
+    corner_radius: int = 18
+    length_inset_px: int = 24
+    edge_gap_px: int = 4
 
     # --- Edge Peek Glow Overlay ---
     edge_glow_enabled: bool = True
@@ -137,13 +145,49 @@ PRESETS: dict[str, dict[str, Any]] = {
             "show_delay_ms": 60,
             "hide_delay_ms": 420,
             "expand_work_area": True,
+            "reveal_mode": "overlay",
             "fullscreen_guard": True,
+            "taskbar_thickness_pct": 1.0,
+            "taskbar_length_pct": 1.0,
             "floating_rounded": False,
+            "capsule_rim_glow": False,
             "edge_glow_enabled": True,
             "edge_glow_thickness": 3,
             "edge_glow_length_pct": 0.26,
             "material_mode": "native",
             "taskbar_opacity": 1.0,
+        },
+    },
+    "liquid": {
+        "name": "液态玻璃",
+        "subtitle": "水滴弯月面折射 · 微棱镜色散 · 晨晖柳絮",
+        "values": {
+            "enabled": True,
+            "hide_mode": "always",
+            "anim_style": "hybrid",
+            "anim_easing": "expo_out",
+            "anim_duration_ms": 200,
+            "trigger_zone_px": 6,
+            "show_delay_ms": 45,
+            "hide_delay_ms": 420,
+            "expand_work_area": True,
+            "reveal_mode": "overlay",
+            "fullscreen_guard": True,
+            "taskbar_thickness_pct": 1.0,
+            "taskbar_length_pct": 1.0,
+            "floating_rounded": True,
+            "corner_radius": 22,
+            "length_inset_px": 24,
+            "edge_gap_px": 4,
+            "material_mode": "liquid_glass",
+            "liquid_refraction": 1.05,
+            "liquid_frost": 0.12,
+            "taskbar_opacity": 1.0,
+            "sync_icons_style": False,
+            "capsule_rim_glow": False,
+            "edge_glow_enabled": True,
+            "edge_glow_thickness": 3,
+            "edge_glow_length_pct": 0.34,
         },
     },
     "smart": {
@@ -159,10 +203,14 @@ PRESETS: dict[str, dict[str, Any]] = {
             "show_delay_ms": 40,
             "hide_delay_ms": 380,
             "expand_work_area": True,
+            "reveal_mode": "dodge",
             "smart_dodge_maximized": True,
             "smart_dodge_overlap": True,
             "fullscreen_guard": True,
+            "taskbar_thickness_pct": 1.0,
+            "taskbar_length_pct": 1.0,
             "floating_rounded": False,
+            "capsule_rim_glow": False,
             "edge_glow_enabled": True,
             "edge_glow_thickness": 2,
             "edge_glow_length_pct": 0.22,
@@ -184,8 +232,12 @@ PRESETS: dict[str, dict[str, Any]] = {
             "show_delay_ms": 0,
             "hide_delay_ms": 220,
             "expand_work_area": True,
+            "reveal_mode": "overlay",
             "fullscreen_guard": True,
+            "taskbar_thickness_pct": 1.0,
+            "taskbar_length_pct": 1.0,
             "floating_rounded": False,
+            "capsule_rim_glow": False,
             "edge_glow_enabled": False,
             "material_mode": "native",
             "taskbar_opacity": 1.0,
@@ -204,10 +256,13 @@ PRESETS: dict[str, dict[str, Any]] = {
             "show_delay_ms": 50,
             "hide_delay_ms": 500,
             "expand_work_area": True,
+            "reveal_mode": "overlay",
+            "taskbar_thickness_pct": 1.0,
+            "taskbar_length_pct": 1.0,
             "floating_rounded": True,
-            "corner_radius": 28,
-            "length_inset_px": 180,
-            "edge_gap_px": 5,
+            "corner_radius": 20,
+            "length_inset_px": 32,
+            "edge_gap_px": 4,
             "material_mode": "starry",
             "material_color": [0.05, 0.16, 0.30, 0.58],
             "taskbar_opacity": 0.92,
