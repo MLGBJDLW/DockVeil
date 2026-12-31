@@ -1,0 +1,178 @@
+name: Build & Release DockVeil
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional release tag (e.g. v2.1.0) to publish a GitHub Release"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build DockVeil.exe & Portable Bundle (Windows x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Python sources compile cleanly
+        shell: pwsh
+        run: |
+          python --version
+          $pyFiles = @("main.py") + (Get-ChildItem -Path "dockveil" -Filter "*.py" | ForEach-Object { $_.FullName })
+          python -m py_compile @pyFiles
+          Write-Host "Verified $($pyFiles.Count) Python files cleanly."
+
+      - name: Locate MinGW-w64 toolchain and compile DockVeil.exe
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "C:\msys64\mingw64\bin",
+            "C:\ProgramData\mingw64\mingw64\bin",
+            "C:\mingw64\bin",
+            "C:\Strawberry\c\bin"
+          )
+          foreach ($dir in $candidates) {
+            if ((Test-Path (Join-Path $dir "gcc.exe")) -and (Test-Path (Join-Path $dir "windres.exe"))) {
+              $env:PATH = "$dir;$env:PATH"
+              Write-Host "Using MinGW-w64 from: $dir"
+              break
+            }
+          }
+
+          gcc --version
+          windres --version
+
+          Push-Location "launcher"
+          try {
+            windres -c 65001 dockveil.rc -O coff -o dockveil_res.o
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            gcc -O2 -s -Wall -Wextra -municode -mwindows dockveil_host.c dockveil_res.o -lshell32 -o "..\DockVeil.exe"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            Remove-Item -Force -ErrorAction SilentlyContinue dockveil_res.o
+          } finally {
+            Pop-Location
+          }
+
+          $exe = Get-Item "DockVeil.exe"
+          Write-Host "Built: $($exe.FullName) ($([math]::Round($exe.Length / 1KB, 1)) KB)"
+          $vi = $exe.VersionInfo
+          Write-Host "FileDescription : $($vi.FileDescription)"
+          Write-Host "ProductName     : $($vi.ProductName)"
+          Write-Host "FileVersion     : $($vi.FileVersion)"
+          if ($vi.FileDescription -ne "DockVeil") {
+            Write-Error "Unexpected FileDescription in DockVeil.exe: $($vi.FileDescription)"
+            exit 1
+          }
+
+      - name: Package portable DockVeil-windows-x64.zip & SHA256SUMS
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "DockVeil-stage\DockVeil"
+          $dist  = Join-Path (Get-Location) "dist"
+          New-Item -ItemType Directory -Force -Path $stage, $dist | Out-Null
+
+          $copyItems = @(
+            "DockVeil.exe",
+            "main.py",
+            "requirements.txt",
+            "setup.ps1",
+            "setup.bat",
+            "launch.vbs",
+            "start.bat",
+            "README.md",
+            "CREDITS.md",
+            "LICENSE",
+            "dockveil",
+            "assets",
+            "launcher"
+          )
+          foreach ($item in $copyItems) {
+            if (Test-Path $item) {
+              Copy-Item -Path $item -Destination $stage -Recurse -Force
+            }
+          }
+          # Strip any __pycache__ or build objects from bundle
+          Get-ChildItem -Path $stage -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
+          Get-ChildItem -Path $stage -Recurse -File -Include "*.pyc","*.o" | Remove-Item -Force
+
+          Copy-Item -Path "DockVeil.exe" -Destination (Join-Path $dist "DockVeil.exe") -Force
+          Compress-Archive -Path $stage -DestinationPath (Join-Path $dist "DockVeil-windows-x64.zip") -Force
+
+          Push-Location $dist
+          try {
+            $hashes = Get-ChildItem -File | Sort-Object Name | ForEach-Object {
+              $h = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower()
+              "$h  $($_.Name)"
+            }
+            $hashes | Set-Content -Path "SHA256SUMS.txt" -Encoding UTF8
+            Get-Content "SHA256SUMS.txt"
+          } finally {
+            Pop-Location
+          }
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: DockVeil-windows-x64
+          path: |
+            dist/DockVeil.exe
+            dist/DockVeil-windows-x64.zip
+            dist/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = if ("${{ github.ref }}".StartsWith("refs/tags/")) {
+            "${{ github.ref_name }}"
+          } else {
+            "${{ inputs.release_tag }}"
+          }
+
+          $notes = @"
+          ## DockVeil $tag — Windows 11 星夜浮窗任务栏控制器
+
+          ### 附件说明
+          - **`DockVeil-windows-x64.zip`**（推荐）：完整便携包（已含原生编译好的 `DockVeil.exe`、全部源码与星夜素材），解压后运行 `setup.bat` 即可在其他 Windows 11 电脑免编译器开箱即用。
+          - **`DockVeil.exe`**：独立原生 Win32 单进程启动宿主（内嵌星夜勋章图标与版本信息，任务管理器显示 `DockVeil`），放入 `git clone` 后的仓库根目录即可直接使用。
+          - **`SHA256SUMS.txt`**：文件完整性校验值。
+
+          ### 快速上手
+          1. 安装 Python 3.11+（Windows）。
+          2. 解压 `DockVeil-windows-x64.zip` 并双击运行 `setup.bat`（自动配置 `.venv` 与 `DockVeil.lnk`）。
+          3. 双击 `DockVeil.exe` 或 `DockVeil.lnk` 启动！
+
+          > 详细灵感致谢、素材版权归属与第三方开源许可请查阅仓库内的 [CREDITS.md](./CREDITS.md)。
+          "@
+
+          $notesPath = Join-Path $env:RUNNER_TEMP "release_notes.md"
+          $notes | Set-Content -Path $notesPath -Encoding UTF8
+
+          $exists = $true
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+
+          if ($exists) {
+            gh release upload $tag "dist/DockVeil.exe" "dist/DockVeil-windows-x64.zip" "dist/SHA256SUMS.txt" --clobber
+            gh release edit $tag --title "DockVeil $tag" --notes-file $notesPath
+          } else {
+            gh release create $tag "dist/DockVeil.exe" "dist/DockVeil-windows-x64.zip" "dist/SHA256SUMS.txt" `
+              --title "DockVeil $tag" `
+              --notes-file $notesPath
+          }

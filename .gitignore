@@ -1,0 +1,26 @@
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local runtime config & machine-specific shortcuts
+config.json
+*.lnk
+.host_ok
+
+# Native build artifacts (built automatically via GitHub Actions Release or launcher/build.bat)
+DockVeil.exe
+launcher/*.o
+launcher/*.res
+dist/
+build/
+
+# IDE & OS temporary files
+.vscode/
+.idea/
+*.log
+Thumbs.db
+.DS_Store
